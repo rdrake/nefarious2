@@ -1860,9 +1860,14 @@ static void sasl_plain_answer(int result, const struct kc_access_token *token,
         negcache_insert(session->authcid, session->cred_hash);
         poscache_remove(session->cred_hash);
       }
+      /* A timeout or a garbled answer keeps its count too: the request
+       * reached Keycloak, which may have checked the password and
+       * counted it.  Only one that cannot have been checked (Keycloak
+       * unreachable, the ircd's own client refused) gives it back. */
       sasl_throttle_settle(session,
                            (result == KC_FORBIDDEN || result == KC_DISABLED
-                            || result == KC_NOT_FOUND)
+                            || result == KC_NOT_FOUND || result == KC_TIMEOUT
+                            || result == KC_ERROR || result == KC_INVALID_RESPONSE)
                            ? SASL_TH_FAILED : SASL_TH_NO_ANSWER);
 
       log_write(LS_SYSTEM, L_INFO, 0,

@@ -1465,8 +1465,10 @@ password, or an account Keycloak says does not exist or is disabled; an
 unreachable Keycloak is not counted.  An attempt counts as a failure when
 it is let through, before its answer arrives, so attempts sent at the same
 moment from many connections cannot all pass a limit that none of them has
-reached yet; one that turns out to be a correct password, or that Keycloak
-could not answer, is taken back off.  0 for a limit (or a TTL) turns that
+reached yet; one that turns out to be a correct password, or that cannot
+have reached Keycloak's password check (Keycloak unreachable, this
+server's client refused), is taken back off.  One that timed out keeps its
+count: Keycloak may still have checked it.  0 for a limit (or a TTL) turns that
 part off.  The counts live in memory, on each server separately.
 
 What they do not cover: PLAIN sent on to services (IAuth or X3, when the
@@ -1478,8 +1480,7 @@ ends; certificate logins (EXTERNAL) and OAUTHBEARER are not limited.  An
 account is keyed by the name as given, so Keycloak's "Login with email"
 (on by default) lets a guesser who knows an account's email address, if
 it fits in ACCOUNTLEN, spend a second budget on the same Keycloak user;
-turn it off in the realm if that matters.  An attempt Keycloak did not
-answer in time is given back here, though Keycloak may have counted it.
+turn it off in the realm if that matters.
 
 These limits bound what IRC sends Keycloak; whether Keycloak then locks
 depends on its own brute-force settings, which count every failure from

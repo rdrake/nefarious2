@@ -6317,9 +6317,10 @@ static void test_plain_account_failure_limit_counts_attempts_in_flight(void **st
   throttle_known_ttl = 0;
 }
 
-/** An answer that says nothing about the password (Keycloak timed out)
- * gives the attempt's charge back: with a limit of 1, the next attempt
- * still reaches Keycloak. */
+/** Keycloak unreachable gives the attempt's charge back (it cannot have
+ * checked the password): with a limit of 1 the next attempt still reaches
+ * Keycloak.  A timeout keeps it (Keycloak may still have checked and
+ * counted it). */
 static void test_plain_failure_limit_refunds_an_outage(void **state)
 {
   struct Client *c;
@@ -6332,7 +6333,7 @@ static void test_plain_failure_limit_refunds_an_outage(void **state)
 
   c = new_client(245, "oa", 0, REG_KEEPS);
   plain_pending(c, "tove", "outage-one");
-  pend_deliver_kind(P_TOKEN, KC_TIMEOUT);
+  pend_deliver_kind(P_TOKEN, KC_UNAVAILABLE);
   run_event_loop();
   fake_of(c)->in_use = 0;
   LocalClientArray[245] = NULL;
@@ -6342,12 +6343,13 @@ static void test_plain_failure_limit_refunds_an_outage(void **state)
   requests = kc_requests;
   plain_pending(c, "tove", "outage-two");
   assert_int_equal(kc_requests, requests + 1);      /* not refused: charge given back */
-  pend_deliver_kind(P_TOKEN, KC_FORBIDDEN);
+  pend_deliver_kind(P_TOKEN, KC_TIMEOUT);
   run_event_loop();
   fake_of(c)->in_use = 0;
   LocalClientArray[246] = NULL;
+  kc_healthy_again();
 
-  /* That one was a wrong password: the limit is used up now. */
+  /* The timeout kept its count: the limit is used up now. */
   c = new_client(247, "oc", 0, REG_KEEPS);
   requests = kc_requests;
   plain_pending(c, "tove", "outage-three");
