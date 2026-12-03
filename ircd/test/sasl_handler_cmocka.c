@@ -779,6 +779,9 @@ int feature_bool(enum Feature feat)
   }
 }
 
+/* SASL_FAIL_* (sasl_throttle.c): off unless a case turns them on. */
+static int throttle_src_limit, throttle_acct_limit, throttle_known_ttl;
+
 int feature_int(enum Feature feat)
 {
   switch (feat) {
@@ -786,6 +789,11 @@ int feature_int(enum Feature feat)
   case FEAT_SASL_MAX_FAILURES: return max_failures;
   case FEAT_SASL_NEGCACHE_TTL: return 60;
   case FEAT_SASL_POSCACHE_TTL: return 300;
+  case FEAT_SASL_FAIL_SOURCE_LIMIT: return throttle_src_limit;
+  case FEAT_SASL_FAIL_SOURCE_PERIOD: return 600;
+  case FEAT_SASL_FAIL_ACCOUNT_LIMIT: return throttle_acct_limit;
+  case FEAT_SASL_FAIL_ACCOUNT_PERIOD: return 600;
+  case FEAT_SASL_KNOWN_SOURCE_TTL: return throttle_known_ttl;
   case FEAT_HOST_HIDING_STYLE: return bed_features ? 1 : 0;
   default: return 0;
   }
@@ -6202,6 +6210,251 @@ static struct fake *plain_answered(int fd, const char *user, int res)
   return f;
 }
 
+/** SASL_FAIL_ACCOUNT_LIMIT: once an account's failures from addresses not
+ * known good for it reach the limit, a further PLAIN attempt is refused
+ * without a Keycloak request -- so Keycloak never counts it toward a lock
+ * -- with FAIL AUTHENTICATE RATE_LIMITED and 904, and is counted toward
+ * SASL_MAX_FAILURES.  A success from an address makes it known good: its
+ * attempts are let through again. */
+static void test_plain_account_failure_limit_refuses_before_keycloak(void **state)
+{
+  struct Client *c;
+  struct fake *f;
+  int requests;
+
+  sasl_init_once();
+  assert_true(sasl_local_available());
+  throttle_acct_limit = 2;
+  throttle_known_ttl = 86400;
+  {
+    /* Two wrong passwords (two different ones: the negative cache answers
+     * a repeated pair itself), each from a new connection. */
+    static const char *const guesses[] = { "guess-one", "guess-two" };
+    int i;
+
+    for (i = 0; i < 2; i++) {
+      c = new_client(230 + i, "tg", 0, REG_KEEPS);
+      f = fake_of(c);
+      plain_pending(c, "tara", guesses[i]);
+      pend_deliver_kind(P_TOKEN, KC_FORBIDDEN);
+      run_event_loop();
+      assert_true(has_numeric(f, ERR_SASLFAIL));
+      f->in_use = 0;
+      LocalClientArray[230 + i] = NULL;
+    }
+  }
+
+  c = new_client(232, "tc", 0, REG_KEEPS);
+  f = fake_of(c);
+  requests = kc_requests;
+  plain_pending(c, "tara", "anotherguess");
+  assert_int_equal(kc_requests, requests);          /* Keycloak not asked */
+  assert_string_equal(f->fail_code, "RATE_LIMITED");
+  assert_true(has_numeric(f, ERR_SASLFAIL));
+  assert_null(cli_saslsession(c));
+  assert_int_equal(cli_sasl_failures(c), 1);
+  f->in_use = 0;
+  LocalClientArray[232] = NULL;
+
+  /* Another account is not affected. */
+  c = new_client(233, "td", 0, REG_KEEPS);
+  f = fake_of(c);
+  requests = kc_requests;
+  plain_pending(c, "tess", "guess");
+  assert_int_equal(kc_requests, requests + 1);
+  pend_deliver_kind(P_TOKEN, KC_FORBIDDEN);
+  run_event_loop();
+  f->in_use = 0;
+  LocalClientArray[233] = NULL;
+
+  /* Off again: the next case sees no limit. */
+  throttle_acct_limit = 0;
+  throttle_known_ttl = 0;
+}
+
+/** Attempts in flight together: the limit counts an attempt when it is
+ * admitted, not when Keycloak answers, so the third of three attempts
+ * started before any answer is refused without asking Keycloak. */
+static void test_plain_account_failure_limit_counts_attempts_in_flight(void **state)
+{
+  static const char *const guesses[] = { "flight-one", "flight-two" };
+  struct Client *c[3];
+  struct fake *f;
+  int i, requests;
+
+  sasl_init_once();
+  assert_true(sasl_local_available());
+  throttle_acct_limit = 2;
+  throttle_known_ttl = 86400;
+
+  requests = kc_requests;
+  for (i = 0; i < 2; i++) {
+    c[i] = new_client(240 + i, "fa", 0, REG_KEEPS);
+    plain_pending(c[i], "tina", guesses[i]);
+  }
+  assert_int_equal(kc_requests, requests + 2);      /* both asked, no answer yet */
+
+  c[2] = new_client(242, "fc", 0, REG_KEEPS);
+  f = fake_of(c[2]);
+  plain_pending(c[2], "tina", "flight-three");
+  assert_int_equal(kc_requests, requests + 2);      /* the third never asked */
+  assert_string_equal(f->fail_code, "RATE_LIMITED");
+  assert_true(has_numeric(f, ERR_SASLFAIL));
+  f->in_use = 0;
+  LocalClientArray[242] = NULL;
+
+  for (i = 0; i < 2; i++) {
+    pend_deliver_kind(P_TOKEN, KC_FORBIDDEN);
+    run_event_loop();
+  }
+  for (i = 0; i < 2; i++) {
+    assert_true(has_numeric(fake_of(c[i]), ERR_SASLFAIL));
+    fake_of(c[i])->in_use = 0;
+    LocalClientArray[240 + i] = NULL;
+  }
+
+  throttle_acct_limit = 0;
+  throttle_known_ttl = 0;
+}
+
+/** An answer that says nothing about the password (Keycloak timed out)
+ * gives the attempt's charge back: with a limit of 1, the next attempt
+ * still reaches Keycloak. */
+static void test_plain_failure_limit_refunds_an_outage(void **state)
+{
+  struct Client *c;
+  int requests;
+
+  sasl_init_once();
+  assert_true(sasl_local_available());
+  throttle_acct_limit = 1;
+  throttle_known_ttl = 86400;
+
+  c = new_client(245, "oa", 0, REG_KEEPS);
+  plain_pending(c, "tove", "outage-one");
+  pend_deliver_kind(P_TOKEN, KC_TIMEOUT);
+  run_event_loop();
+  fake_of(c)->in_use = 0;
+  LocalClientArray[245] = NULL;
+  kc_healthy_again();
+
+  c = new_client(246, "ob", 0, REG_KEEPS);
+  requests = kc_requests;
+  plain_pending(c, "tove", "outage-two");
+  assert_int_equal(kc_requests, requests + 1);      /* not refused: charge given back */
+  pend_deliver_kind(P_TOKEN, KC_FORBIDDEN);
+  run_event_loop();
+  fake_of(c)->in_use = 0;
+  LocalClientArray[246] = NULL;
+
+  /* That one was a wrong password: the limit is used up now. */
+  c = new_client(247, "oc", 0, REG_KEEPS);
+  requests = kc_requests;
+  plain_pending(c, "tove", "outage-three");
+  assert_int_equal(kc_requests, requests);
+  assert_string_equal(fake_of(c)->fail_code, "RATE_LIMITED");
+  fake_of(c)->in_use = 0;
+  LocalClientArray[247] = NULL;
+
+  throttle_acct_limit = 0;
+  throttle_known_ttl = 0;
+}
+
+/** Gives \a c the IPv4 address 10.0.0.\a last (the fakes have none). */
+static void set_ipv4(struct Client *c, int last)
+{
+  memset(&cli_ip(c), 0, sizeof(cli_ip(c)));
+  cli_ip(c).in6_16[5] = 0xffff;
+  cli_ip(c).in6_16[6] = htons(0x0a00);
+  cli_ip(c).in6_16[7] = htons((unsigned short)last);
+}
+
+/** The limit comes before the auth caches: while the owner's login is in
+ * the positive cache, a guesser over the limit is refused for the right
+ * password too (else the cache would confirm a right guess after the
+ * limit refused the wrong ones); the owner's own address still gets in
+ * from the cache. */
+static void test_plain_failure_limit_before_positive_cache(void **state)
+{
+  struct Client *c;
+  struct fake *f;
+  int requests;
+
+  sasl_init_once();
+  assert_true(sasl_local_available());
+  throttle_acct_limit = 1;
+  throttle_known_ttl = 86400;
+
+  first_login(250, "tilda", "tildapw", 1);     /* the owner, from its address */
+
+  c = new_client(251, "ga", 0, REG_KEEPS);
+  set_ipv4(c, 9);
+  plain_pending(c, "tilda", "wrong-guess");
+  pend_deliver_kind(P_TOKEN, KC_FORBIDDEN);
+  run_event_loop();
+  fake_of(c)->in_use = 0;
+  LocalClientArray[251] = NULL;
+
+  c = new_client(252, "gb", 0, REG_KEEPS);
+  set_ipv4(c, 9);
+  f = fake_of(c);
+  requests = kc_requests;
+  plain_pending(c, "tilda", "tildapw");        /* the right one, over the limit */
+  assert_int_equal(kc_requests, requests);
+  assert_string_equal(f->fail_code, "RATE_LIMITED");
+  assert_false(has_numeric(f, RPL_SASLSUCCESS));
+  assert_true(has_numeric(f, ERR_SASLFAIL));
+  f->in_use = 0;
+  LocalClientArray[252] = NULL;
+
+  c = new_client(253, "gc", 0, REG_KEEPS);     /* the owner's address: known */
+  f = fake_of(c);
+  requests = kc_requests;
+  plain_pending(c, "tilda", "tildapw");
+  assert_int_equal(kc_requests, requests);     /* answered from the cache */
+  assert_true(has_numeric(f, RPL_SASLSUCCESS));
+  f->in_use = 0;
+  LocalClientArray[253] = NULL;
+
+  throttle_acct_limit = 0;
+  throttle_known_ttl = 0;
+}
+
+/** KC_UNVERIFIED comes only with the right password: not a failed guess,
+ * its charge is given back (with a limit of 1 the next attempt still
+ * reaches Keycloak). */
+static void test_plain_failure_limit_refunds_unverified(void **state)
+{
+  struct Client *c;
+  int requests;
+
+  sasl_init_once();
+  assert_true(sasl_local_available());
+  throttle_acct_limit = 1;
+  throttle_known_ttl = 86400;
+
+  c = new_client(255, "ua", 0, REG_KEEPS);
+  set_ipv4(c, 20);
+  plain_pending(c, "ulla", "ullapw");
+  pend_deliver_kind(P_TOKEN, KC_UNVERIFIED);
+  run_event_loop();
+  fake_of(c)->in_use = 0;
+  LocalClientArray[255] = NULL;
+
+  c = new_client(256, "ub", 0, REG_KEEPS);
+  set_ipv4(c, 21);
+  requests = kc_requests;
+  plain_pending(c, "ulla", "ullapw");
+  assert_int_equal(kc_requests, requests + 1);
+  pend_deliver_kind(P_TOKEN, KC_UNVERIFIED);
+  run_event_loop();
+  fake_of(c)->in_use = 0;
+  LocalClientArray[256] = NULL;
+
+  throttle_acct_limit = 0;
+  throttle_known_ttl = 0;
+}
+
 /** \a n refusals of the ircd's own client in a row, Keycloak still usable
  * and sasl not withdrawn after each. */
 static void client_refusals_tolerated(int n)
@@ -6605,6 +6858,11 @@ int main(void)
     cmocka_unit_test_setup(max_failures_mark_is_final, setup),
     cmocka_unit_test_setup(max_failures_unavailable_never_counts, setup),
     cmocka_unit_test_setup(test_plain_disabled_account_is_a_credential_failure, setup),
+    cmocka_unit_test_setup(test_plain_account_failure_limit_refuses_before_keycloak, setup),
+    cmocka_unit_test_setup(test_plain_account_failure_limit_counts_attempts_in_flight, setup),
+    cmocka_unit_test_setup(test_plain_failure_limit_refunds_an_outage, setup),
+    cmocka_unit_test_setup(test_plain_failure_limit_before_positive_cache, setup),
+    cmocka_unit_test_setup(test_plain_failure_limit_refunds_unverified, setup),
     cmocka_unit_test_setup(test_plain_client_refused_once_keeps_keycloak_usable, setup),
     cmocka_unit_test_setup(test_plain_client_refused_five_in_a_row_withdraws_sasl, setup),
     cmocka_unit_test_setup(test_plain_client_refused_run_ends_on_an_accepted_answer, setup),

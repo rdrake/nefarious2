@@ -39,6 +39,7 @@
 #include "s_misc.h"
 #include "s_user.h"
 #include "metadata.h"
+#include "sasl_throttle.h"
 
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -222,6 +223,125 @@ static uint64_t siphash24(const void *src, size_t len, const uint8_t key[16])
 /** Random SipHash key, set once at init. */
 static uint8_t authcache_siphash_key[16];
 static int     authcache_initialized = 0;
+
+/* ---- Failed-login limits across connections (sasl_throttle.c) ----
+ *
+ * SASL_MAX_FAILURES counts per connection, and Keycloak sees every attempt
+ * as coming from this server, so on its own Keycloak can only lock the
+ * account: anyone who knows a name could then keep its owner out.  Password
+ * attempts (PLAIN, SCRAM) are counted here per source address and per
+ * account before Keycloak or the stored SCRAM keys are consulted; see
+ * include/sasl_throttle.h.  Keys are SipHash values under a key of their
+ * own, so a client cannot aim names or addresses at one bucket.
+ */
+static uint8_t sasl_throttle_key[16];
+
+static void sasl_throttle_limits_now(struct sasl_throttle_limits *lim)
+{
+  lim->src_limit = feature_int(FEAT_SASL_FAIL_SOURCE_LIMIT);
+  lim->src_period = feature_int(FEAT_SASL_FAIL_SOURCE_PERIOD);
+  lim->acct_limit = feature_int(FEAT_SASL_FAIL_ACCOUNT_LIMIT);
+  lim->acct_period = feature_int(FEAT_SASL_FAIL_ACCOUNT_PERIOD);
+  lim->known_ttl = feature_int(FEAT_SASL_KNOWN_SOURCE_TTL);
+}
+
+/* The account, case-folded as authcache_hash() folds it. */
+static uint64_t sasl_throttle_acct_key(const char *account)
+{
+  char buf[ACCOUNTLEN + 1];
+  size_t i;
+
+  for (i = 0; i < ACCOUNTLEN && account[i]; i++)
+    buf[i] = ToLower(account[i]);
+  return siphash24(buf, i, sasl_throttle_key);
+}
+
+/* The client's address, IPv6 by its /64 (the rest is the user's to pick). */
+static uint64_t sasl_throttle_src_key(struct Client *cptr)
+{
+  struct irc_in_addr canon;
+  const struct irc_in_addr *ip = &cli_ip(cptr);
+
+  memset(&canon, 0, sizeof(canon));
+  if (irc_in_addr_is_ipv4(ip)) {
+    canon.in6_16[6] = ip->in6_16[6];
+    canon.in6_16[7] = ip->in6_16[7];
+  } else
+    memcpy(&canon, ip, 4 * sizeof(canon.in6_16[0]));
+  return siphash24(&canon, sizeof(canon), sasl_throttle_key);
+}
+
+/** May cptr try a password for account now?  When it may, the attempt is
+ * counted as a failure at once (sasl_throttle_admit(): attempts in flight
+ * together cannot all pass a limit none of them has reached yet) and
+ * recorded in the session for sasl_throttle_settle().  When not, the
+ * client is told why (FAIL AUTHENTICATE RATE_LIMITED) and 0 is returned;
+ * the caller ends the exchange as for any refused credentials, and nothing
+ * is counted. */
+static int sasl_throttle_allows(struct Client *cptr, const char *mech,
+                                const char *account)
+{
+  struct SASLSession *session = cli_saslsession(cptr);
+  struct sasl_throttle_limits lim;
+  enum sasl_throttle_result res;
+  uint64_t acct = sasl_throttle_acct_key(account);
+  uint64_t src = sasl_throttle_src_key(cptr);
+  int acct_charged = 0;
+
+  sasl_throttle_limits_now(&lim);
+  res = sasl_throttle_admit(acct, src, CurrentTime, &lim, &acct_charged);
+  if (res == SASL_THROTTLE_OK) {
+    if (session) {
+      session->throttle_admitted = 1;
+      session->throttle_acct_charged = acct_charged;
+      session->throttle_at = CurrentTime;
+      session->throttle_acct = acct;
+      session->throttle_src = src;
+    } else  /* (every caller has a session; never charge what cannot settle) */
+      sasl_throttle_refund(acct, src, CurrentTime, acct_charged, CurrentTime, &lim);
+    return 1;
+  }
+  log_write(LS_SYSTEM, L_INFO, 0,
+            "SASL %s: %s for %s refused without asking (client %C): %s",
+            mech, "password attempt", account, cptr,
+            res == SASL_THROTTLE_SOURCE
+            ? "too many failed logins from this address (SASL_FAIL_SOURCE_LIMIT)"
+            : "too many failed logins to this account from new addresses (SASL_FAIL_ACCOUNT_LIMIT)");
+  send_fail(cptr, "AUTHENTICATE", "RATE_LIMITED", NULL,
+            res == SASL_THROTTLE_SOURCE
+            ? "Too many failed logins from your address; try again later"
+            : "Too many failed logins to this account; try again later, or log in from an address you have used before");
+  return 0;
+}
+
+/** How an attempt sasl_throttle_allows() admitted ended. */
+enum sasl_throttle_outcome {
+  SASL_TH_FAILED,     /* the credentials failed: the charge stays */
+  SASL_TH_SUCCEEDED,  /* the password was right: charge back, source known good */
+  SASL_TH_NO_ANSWER   /* nothing learned about the password (outage, policy):
+                       * charge back */
+};
+
+/** Settles the session's admitted attempt, once.  An attempt never
+ * settled (the client left while Keycloak was asked) keeps its charge. */
+static void sasl_throttle_settle(struct SASLSession *session,
+                                 enum sasl_throttle_outcome how)
+{
+  struct sasl_throttle_limits lim;
+
+  if (!session || !session->throttle_admitted)
+    return;
+  session->throttle_admitted = 0;
+  if (how == SASL_TH_FAILED)
+    return;
+  sasl_throttle_limits_now(&lim);
+  sasl_throttle_refund(session->throttle_acct, session->throttle_src,
+                       session->throttle_at, session->throttle_acct_charged,
+                       CurrentTime, &lim);
+  if (how == SASL_TH_SUCCEEDED)
+    sasl_throttle_succeeded(session->throttle_acct, session->throttle_src,
+                            CurrentTime, &lim);
+}
 
 /** Compute SipHash of lowercase(username) + NUL + password. */
 static uint64_t authcache_hash(const char *username, const char *password)
@@ -552,6 +672,7 @@ static void authcache_init(void)
 
   /* Generate random SipHash key via OpenSSL */
   RAND_bytes(authcache_siphash_key, sizeof(authcache_siphash_key));
+  RAND_bytes(sasl_throttle_key, sizeof(sasl_throttle_key));
 
   memset(negcache_table, 0, sizeof(negcache_table));
   memset(poscache_table, 0, sizeof(poscache_table));
@@ -1525,6 +1646,7 @@ static int sasl_kc_not_started(struct Client *sptr, struct sasl_cb_ctx *ctx,
                                const char *mech)
 {
   MyFree(ctx);
+  sasl_throttle_settle(cli_saslsession(sptr), SASL_TH_NO_ANSWER);
   log_write(LS_SYSTEM, L_WARNING, 0,
             "SASL %s: could not start the Keycloak request for %C",
             mech, sptr);
@@ -1689,6 +1811,7 @@ static void sasl_plain_answer(int result, const struct kc_access_token *token,
                       kcid);
       negcache_remove(session->cred_hash);
     }
+    sasl_throttle_settle(session, SASL_TH_SUCCEEDED);
 
     log_write(LS_SYSTEM, L_INFO, 0,
               "SASL PLAIN: Successful authentication for %s (client %C)",
@@ -1704,6 +1827,10 @@ static void sasl_plain_answer(int result, const struct kc_access_token *token,
       log_write(LS_SYSTEM, L_INFO, 0,
                 "SASL PLAIN: unverified account %s (client %C)",
                 session->authcid, acptr);
+      /* Keycloak says this only once the password is right: not a failed
+       * guess (and, as for SCRAM's verification refusal, no known-good
+       * source either). */
+      sasl_throttle_settle(session, SASL_TH_NO_ANSWER);
       send_fail(acptr, "AUTHENTICATE", "VERIFICATION_REQUIRED", NULL,
                 "Your account email is not verified - check your email for "
                 "the verification link, then try again");
@@ -1733,6 +1860,10 @@ static void sasl_plain_answer(int result, const struct kc_access_token *token,
         negcache_insert(session->authcid, session->cred_hash);
         poscache_remove(session->cred_hash);
       }
+      sasl_throttle_settle(session,
+                           (result == KC_FORBIDDEN || result == KC_DISABLED
+                            || result == KC_NOT_FOUND)
+                           ? SASL_TH_FAILED : SASL_TH_NO_ANSWER);
 
       log_write(LS_SYSTEM, L_INFO, 0,
                 "SASL PLAIN: Failed authentication for %s (client %C, result %d)",
@@ -1827,6 +1958,21 @@ static int sasl_handle_plain(struct Client *sptr, const unsigned char *decoded, 
               authcid_str, authzid_str, sptr);
   }
 
+  /* Failed logins across connections, before either auth cache: refused
+   * here, Keycloak never sees the attempt (and so never locks the account
+   * over it), and a guess over the limit learns nothing from the caches
+   * either (a positive-cache hit would otherwise confirm a right guess
+   * after the limit refused the wrong ones). */
+  if (!sasl_throttle_allows(sptr, "PLAIN", authcid_str)) {
+    sasl_fail_reply(sptr, "");
+    session->state = SASL_STATE_FAILED;
+    EndSASLExchange(sptr);
+    if (t_active(&cli_sasltimeout(sptr)))
+      timer_del(&cli_sasltimeout(sptr));
+    sasl_session_free(sptr);
+    return sasl_hold_release(sptr);   /* CPTR_KILLED: sptr is gone */
+  }
+
   /* Auth cache check — avoids Keycloak round-trip for repeated attempts */
   if (authcache_initialized) {
     uint64_t cred_hash = authcache_hash(authcid_str, password_str);
@@ -1836,6 +1982,7 @@ static int sasl_handle_plain(struct Client *sptr, const unsigned char *decoded, 
       log_write(LS_SYSTEM, L_DEBUG, 0,
                 "SASL PLAIN: Negative cache hit for %s (client %C)",
                 authcid_str, sptr);
+      sasl_throttle_settle(session, SASL_TH_FAILED);
       sasl_fail_reply(sptr, "");
       session->state = SASL_STATE_FAILED;
       EndSASLExchange(sptr);
@@ -1859,6 +2006,7 @@ static int sasl_handle_plain(struct Client *sptr, const unsigned char *decoded, 
         log_write(LS_SYSTEM, L_DEBUG, 0,
                   "SASL PLAIN: Positive cache hit for %s (client %C)",
                   authcid_str, sptr);
+        sasl_throttle_settle(session, SASL_TH_SUCCEEDED);
         return sasl_complete_login(sptr, login_as, 0,
                                    sasl_id_for(login_as, cached_account, cached_kcid),
                                    0);  /* a cached answer */
@@ -2428,6 +2576,8 @@ static void sasl_scram_creds_answer(int result, const struct kc_user *user, void
               session->authcid, acptr);
     if (result == KC_SUCCESS || result == KC_NOT_FOUND)
       sasl_failure_count(acptr);              /* no such user or no creds */
+    sasl_throttle_settle(session, (result == KC_SUCCESS || result == KC_NOT_FOUND)
+                                  ? SASL_TH_FAILED : SASL_TH_NO_ANSWER);
     send_reply(acptr, ERR_SASLFAIL, "");
     session->state = SASL_STATE_FAILED;
     EndSASLExchange(acptr);
@@ -2450,6 +2600,7 @@ static void sasl_scram_creds_answer(int result, const struct kc_user *user, void
               "SASL SCRAM: unverified account %s (client %C)",
               session->authcid, acptr);
     sasl_failure_count(acptr);                /* refused by policy */
+    sasl_throttle_settle(session, SASL_TH_NO_ANSWER);
     send_fail(acptr, "AUTHENTICATE", "VERIFICATION_REQUIRED", NULL,
               "Your account email is not verified - check your email for "
               "the verification link, then try again");
@@ -2473,6 +2624,7 @@ static void sasl_scram_creds_answer(int result, const struct kc_user *user, void
       decoded_len != 32) {
     log_write(LS_SYSTEM, L_WARNING, 0,
               "SASL SCRAM: Invalid StoredKey for %s", session->authcid);
+    sasl_throttle_settle(session, SASL_TH_NO_ANSWER);  /* the server's fault */
     send_reply(acptr, ERR_SASLFAIL, "");
     sasl_abort_from_kc(acptr);
     return;
@@ -2482,6 +2634,7 @@ static void sasl_scram_creds_answer(int result, const struct kc_user *user, void
       decoded_len != 32) {
     log_write(LS_SYSTEM, L_WARNING, 0,
               "SASL SCRAM: Invalid ServerKey for %s", session->authcid);
+    sasl_throttle_settle(session, SASL_TH_NO_ANSWER);  /* the server's fault */
     send_reply(acptr, ERR_SASLFAIL, "");
     sasl_abort_from_kc(acptr);
     return;
@@ -2627,6 +2780,13 @@ static int sasl_scram_client_first(struct Client *sptr,
   MyFree(session->scram_client_first_bare); /* free prior before re-dup (F-SW3) */
   DupString(session->scram_client_first_bare, bare);
 
+  /* Failed logins across connections (the proof is checked here, so
+   * Keycloak's own failure count never sees a SCRAM guess). */
+  if (!sasl_throttle_allows(sptr, "SCRAM", username)) {
+    sasl_fail_reply(sptr, "");
+    return -1;
+  }
+
   /* Async fetch user from Keycloak to get SCRAM credentials */
   session->state = SASL_STATE_WAITING_KC;
 
@@ -2710,6 +2870,7 @@ static int sasl_scram_client_final(struct Client *sptr,
   if (hmac_sha256(session->scram_stored_key, 32,
                   (const unsigned char *)auth_message, strlen(auth_message),
                   client_sig) != 0) {
+    sasl_throttle_settle(session, SASL_TH_NO_ANSWER);  /* the server's fault */
     send_reply(sptr, ERR_SASLFAIL, ": HMAC computation failed");
     return -1;
   }
@@ -2719,6 +2880,7 @@ static int sasl_scram_client_final(struct Client *sptr,
 
   /* StoredKey' = H(ClientKey) — should match stored StoredKey */
   if (sha256_hash(client_key, 32, stored_key_check) != 0) {
+    sasl_throttle_settle(session, SASL_TH_NO_ANSWER);  /* the server's fault */
     send_reply(sptr, ERR_SASLFAIL, ": hash computation failed");
     return -1;
   }
@@ -2727,9 +2889,14 @@ static int sasl_scram_client_final(struct Client *sptr,
     log_write(LS_SYSTEM, L_INFO, 0,
               "SASL SCRAM: Proof verification failed for %s (client %C)",
               session->authcid, sptr);
+    sasl_throttle_settle(session, SASL_TH_FAILED);
     sasl_fail_reply(sptr, "");
     return -1;
   }
+
+  /* The proof shows the password: settled here, not at the client's final
+   * ack, which a client may never send. */
+  sasl_throttle_settle(session, SASL_TH_SUCCEEDED);
 
   /* Verification passed! Compute ServerSignature for mutual auth */
   /* ServerSignature = HMAC(ServerKey, AuthMessage) */
@@ -2784,6 +2951,7 @@ static int sasl_scram_complete(struct Client *sptr)
   log_write(LS_SYSTEM, L_INFO, 0,
             "SASL SCRAM: Successful authentication for %s (client %C)",
             login_as, sptr);
+  sasl_throttle_settle(session, SASL_TH_SUCCEEDED);
   return sasl_complete_login(sptr, login_as,
                              0,
                              sasl_id_for(login_as, session->authcid, session->kc_id),

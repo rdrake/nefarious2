@@ -322,6 +322,7 @@ IRCD_SRC = \
 	random.c \
 	recv_classify.c \
 	register_throttle.c \
+	sasl_throttle.c \
 	replay.c \
 	s_auth.c \
 	s_bsd.c \

@@ -64,6 +64,7 @@ CMOCKA_TESTPROGS = \
 	ml_fallback_cmocka \
 	send_s2s_tags_cmocka \
 	register_throttle_cmocka \
+	sasl_throttle_cmocka \
 	ipcheck_refund_cmocka \
 	ipcheck_cmocka \
 	fakelag_cmocka \
@@ -189,6 +190,7 @@ DEP_SRC = \
 	ml_fallback_cmocka.c \
 	send_s2s_tags_cmocka.c \
 	register_throttle_cmocka.c \
+	sasl_throttle_cmocka.c \
 	ipcheck_refund_cmocka.c \
 	ipcheck_cmocka.c \
 	fakelag_cmocka.c \
@@ -535,6 +537,16 @@ REGISTER_THROTTLE_CMOCKA_OBJS = register_throttle_cmocka.o register_throttle_tes
 register_throttle_cmocka: $(REGISTER_THROTTLE_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(REGISTER_THROTTLE_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
+# sasl_throttle tests - the module is recompiled with 1-bucket, 4-slot
+# tables so the replacement paths are reachable with arbitrary keys.
+# No test_stub.o: the module is pure by design (no log_write, no ircd deps).
+sasl_throttle_test.o: ../sasl_throttle.c ../../include/sasl_throttle.h
+	${CC} ${CFLAGS} ${CPPFLAGS} -DSASL_THROTTLE_SRC_BITS=0 -DSASL_THROTTLE_ACCT_BITS=0 -DSASL_THROTTLE_KNOWN_BITS=0 -DSASL_THROTTLE_DEPTH=4 -c -o $@ ../sasl_throttle.c
+
+SASL_THROTTLE_CMOCKA_OBJS = sasl_throttle_cmocka.o sasl_throttle_test.o
+sasl_throttle_cmocka: $(SASL_THROTTLE_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(SASL_THROTTLE_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
 # ipcheck_refund tests - the module is recompiled with a 1-bucket, 2-slot
 # table so a full bucket is reachable with arbitrary account names.
 # No test_stub.o: the module is pure by design (no log_write, no ircd deps).
@@ -780,7 +792,7 @@ rename_handlers_cmocka: $(RENAME_HANDLERS_CMOCKA_OBJS)
 SASL_HANDLER_CMOCKA_OBJS = sasl_handler_cmocka.o ../sasl_auth.o \
 	../m_authenticate.o ../m_register.o ../m_defaults.o ../ircd_string.o \
 	../ircd_alloc.o ../account_id.o ../webpush_keyring.o \
-	../bouncer_rebind_auth.o
+	../bouncer_rebind_auth.o ../sasl_throttle.o
 sasl_handler_cmocka: $(SASL_HANDLER_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(SASL_HANDLER_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS)
 

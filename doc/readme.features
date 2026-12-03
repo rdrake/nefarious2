@@ -1420,6 +1420,86 @@ After an account change the connection's mode-synced user modes (+i, +p,
 connection class's default -- none is kept from the old account -- and a
 persistence profile attached under the old account is dropped.  The
 change joins or makes no bouncer session.
+SASL_FAIL_SOURCE_LIMIT
+  * Type: integer
+  * Default: 10
+
+SASL_FAIL_SOURCE_PERIOD
+  * Type: integer (seconds)
+  * Default: 600
+
+SASL_FAIL_ACCOUNT_LIMIT
+  * Type: integer
+  * Default: 3
+
+SASL_FAIL_ACCOUNT_PERIOD
+  * Type: integer (seconds)
+  * Default: 600
+
+SASL_KNOWN_SOURCE_TTL
+  * Type: integer (seconds)
+  * Default: 2592000 (30 days)
+
+Limits on failed password logins (local PLAIN and SCRAM-SHA-256) across
+connections, on this server.  SASL_MAX_FAILURES counts per connection only,
+and Keycloak sees every attempt as coming from this server, so its
+brute-force detection can only lock the account: with it on, anyone who
+knows an account name could keep the owner out with a few wrong attempts;
+with it off, nothing limits guessing.  These limits refuse an attempt
+before Keycloak (or, for SCRAM, the stored keys) is consulted, so a refused
+attempt never counts toward a Keycloak lock.
+
+A source is the client's address, an IPv6 address by its /64.  A source
+may fail SASL_FAIL_SOURCE_LIMIT times in a window of
+SASL_FAIL_SOURCE_PERIOD seconds, the window opening at its first counted
+failure.  An account may fail SASL_FAIL_ACCOUNT_LIMIT times per window of
+SASL_FAIL_ACCOUNT_PERIOD seconds from sources not known good for it.  A
+source is known good for an account for SASL_KNOWN_SOURCE_TTL seconds after
+a successful password login from it: those attempts neither use up nor are
+refused by the account's limit (they are still bound by their source's),
+so the owner's usual address keeps working while an attacker's attempts on
+the account are refused.  A refused attempt is answered 904 after
+"FAIL AUTHENTICATE RATE_LIMITED", counts toward SASL_MAX_FAILURES, and
+records nothing here.  A success resets nothing.  A failure is a wrong
+password, or an account Keycloak says does not exist or is disabled; an
+unreachable Keycloak is not counted.  An attempt counts as a failure when
+it is let through, before its answer arrives, so attempts sent at the same
+moment from many connections cannot all pass a limit that none of them has
+reached yet; one that turns out to be a correct password, or that Keycloak
+could not answer, is taken back off.  0 for a limit (or a TTL) turns that
+part off.  The counts live in memory, on each server separately.
+
+What they do not cover: PLAIN sent on to services (IAuth or X3, when the
+local tier is off or unhealthy) is limited there, not here.  The source
+limit also binds addresses known good for an account, so one guesser
+behind an address many users share (carrier-grade NAT, a gateway without
+WEBIRC) holds up password logins for everyone behind it until the window
+ends; certificate logins (EXTERNAL) and OAUTHBEARER are not limited.  An
+account is keyed by the name as given, so Keycloak's "Login with email"
+(on by default) lets a guesser who knows an account's email address, if
+it fits in ACCOUNTLEN, spend a second budget on the same Keycloak user;
+turn it off in the realm if that matters.  An attempt Keycloak did not
+answer in time is given back here, though Keycloak may have counted it.
+
+These limits bound what IRC sends Keycloak; whether Keycloak then locks
+depends on its own brute-force settings, which count every failure from
+every client of the realm:
+
+  * "Quick Login Check Milliseconds": the default 1000 locks an account
+    after two failures under a second apart, which SASL_FAIL_ACCOUNT_LIMIT
+    2 or more allows.  Set it to 1.
+  * Keycloak's failure count only resets after "Failure Reset Time" passes
+    with no failure (default 12 hours), so a patient attacker who spends
+    each window's SASL_FAIL_ACCOUNT_LIMIT still adds up to "Max Login
+    Failures" in the end: at the defaults, 3 failures per 10 minutes per
+    server reach 30 in under two hours.  To keep IRC from ever tripping a
+    lock, "Max Login Failures" must exceed 2 x SASL_FAIL_ACCOUNT_LIMIT x
+    the number of servers, and "Failure Reset Time" must be shorter than
+    SASL_FAIL_ACCOUNT_PERIOD / (SASL_FAIL_ACCOUNT_LIMIT x servers).  A short
+    reset time also weakens Keycloak's protection of its own login page,
+    which then allows one guess per reset time indefinitely; a longer
+    SASL_FAIL_ACCOUNT_PERIOD allows a longer reset time.
+
 
 KEYCLOAK_ISSUER
   * Type: string

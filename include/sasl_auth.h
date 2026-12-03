@@ -84,6 +84,15 @@ struct SASLSession {
    * challenge after an introspection that did not answer): its 904 is not
    * counted (SASL_MAX_FAILURES). */
   int                fail_unavailable;
+
+  /* A password attempt admitted by the failed-login limits
+   * (sasl_throttle_admit()): counted as a failure until its answer says
+   * otherwise (sasl_throttle_settle()). */
+  int                throttle_admitted;
+  int                throttle_acct_charged;
+  time_t             throttle_at;
+  uint64_t           throttle_acct;
+  uint64_t           throttle_src;
 };
 
 /** Heap-allocated context for async Keycloak callbacks.
