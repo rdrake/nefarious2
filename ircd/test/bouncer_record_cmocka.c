@@ -42,7 +42,8 @@ static void test_layout_sizes(void **state)
   assert_int_equal(bounce_record_size(9), 14360);
   assert_int_equal(bounce_record_size(10), 14648);
   assert_int_equal(bounce_record_size(11), 14656);
-  assert_int_equal(bounce_record_size(BOUNCER_DB_VERSION), 14680);
+  assert_int_equal(bounce_record_size(12), 14680);
+  assert_int_equal(bounce_record_size(BOUNCER_DB_VERSION), 15320);
   assert_int_equal(bounce_record_size(6), 0);
   assert_int_equal(bounce_record_size(BOUNCER_DB_VERSION + 1), 0);
 }
@@ -71,6 +72,13 @@ static void test_frozen_layout_offsets(void **state)
 
   /* v9 */
   assert_int_equal(offsetof(struct BounceSessionRecord_v9, bsr_oper_name), 14320);
+
+  /* v12: v11 and the Keycloak id */
+  assert_int_equal(offsetof(struct BounceSessionRecord_v12, bsr_kc_id), 14656);
+  assert_int_equal(sizeof(struct BounceSessionRecord_v12), 14680);
+
+  /* v13: the services grant's list after v12's whole layout */
+  assert_int_equal(offsetof(struct BounceSessionRecord, bsr_svc_privs), 14680);
 }
 
 static void test_v8_migrates(void **state)
@@ -240,6 +248,8 @@ static void test_v10_v11_and_current(void **state)
   rec->bsr_snomask = 0x55;
   rec->bsr_snomask_known = 1;
   strcpy(rec->bsr_kc_id, "kcid");
+  strcpy(rec->bsr_oper_name, "*");
+  strcpy(rec->bsr_svc_privs, "CHAN_LIMIT KILL PROPAGATE ");
 
   rec->bsr_version = 10;
   buf = exact_copy(rec, sizeof(struct BounceSessionRecord_v10));
@@ -260,11 +270,26 @@ static void test_v10_v11_and_current(void **state)
   assert_int_equal(out->bsr_kc_id[0], '\0');
   free(buf);
 
+  /* v13 without the services grant's privilege list (#310): the grant's
+   * marker is kept, its list is empty (nothing is given back from it). */
+  rec->bsr_version = 12;
+  buf = exact_copy(rec, sizeof(struct BounceSessionRecord_v12));
+  memset(out, 0xa5, sizeof(*out));
+  assert_int_equal(bounce_record_decode(buf, sizeof(struct BounceSessionRecord_v12),
+                                        out, &version), BOUNCE_REC_MIGRATED);
+  assert_int_equal(version, 12);
+  assert_int_equal(out->bsr_version, BOUNCER_DB_VERSION);
+  assert_string_equal(out->bsr_kc_id, "kcid");
+  assert_string_equal(out->bsr_oper_name, "*");
+  assert_int_equal(out->bsr_svc_privs[0], '\0');
+  free(buf);
+
   rec->bsr_version = BOUNCER_DB_VERSION;
   buf = exact_copy(rec, sizeof(*rec));
   assert_int_equal(bounce_record_decode(buf, sizeof(*rec), out, &version),
                    BOUNCE_REC_CURRENT);
   assert_memory_equal(out, rec, sizeof(*rec));
+  assert_string_equal(out->bsr_svc_privs, "CHAN_LIMIT KILL PROPAGATE ");
   free(buf);
   free(rec);
   free(out);
@@ -448,7 +473,7 @@ static void test_record_field_offsets(void **state)
 {
   (void)state;
   /* The fields the restore rule and the eviction pass read, as literal
-   * offsets of the current (v12) layout, LP64: a move of any of them
+   * offsets of the current (v13) layout, LP64: a move of any of them
    * changes the on-disk format (bump BOUNCER_DB_VERSION instead). */
   assert_int_equal(offsetof(struct BounceSessionRecord, bsr_disconnect_time), 200);
   assert_int_equal(offsetof(struct BounceSessionRecord, bsr_last_active), 208);

@@ -47,6 +47,12 @@ BR_CHECK(v10_prefix, sizeof(struct BounceSessionRecord_v10)
                      == offsetof(struct BounceSessionRecord, bsr_snomask));
 BR_CHECK(v11_prefix, sizeof(struct BounceSessionRecord_v11)
                      == offsetof(struct BounceSessionRecord, bsr_kc_id));
+/* ... and v12 records too: the frozen v12 layout is the current one up to
+ * the services grant's list (#310), its tail padding included. */
+BR_CHECK(v12_prefix, sizeof(struct BounceSessionRecord_v12)
+                     == offsetof(struct BounceSessionRecord, bsr_svc_privs));
+BR_CHECK(v12_kc_id, offsetof(struct BounceSessionRecord_v12, bsr_kc_id)
+                    == offsetof(struct BounceSessionRecord, bsr_kc_id));
 
 #if defined(__LP64__) || defined(_LP64)
 /* The sizes each version's own build wrote (LP64, measured against the
@@ -59,13 +65,15 @@ BR_CHECK(v8_size,  sizeof(struct BounceSessionRecord_v8)  == 14320);
 BR_CHECK(v9_size,  sizeof(struct BounceSessionRecord_v9)  == 14360);
 BR_CHECK(v10_size, sizeof(struct BounceSessionRecord_v10) == 14648);
 BR_CHECK(v11_size, sizeof(struct BounceSessionRecord_v11) == 14656);
-BR_CHECK(v12_size, sizeof(struct BounceSessionRecord)     == 14680);
+BR_CHECK(v12_size, sizeof(struct BounceSessionRecord_v12) == 14680);
+BR_CHECK(v13_size, sizeof(struct BounceSessionRecord)     == 15320);
 #endif
 
 size_t bounce_record_size(uint32_t version)
 {
   switch (version) {
   case BOUNCER_DB_VERSION: return sizeof(struct BounceSessionRecord);
+  case 12: return sizeof(struct BounceSessionRecord_v12);
   case 11: return sizeof(struct BounceSessionRecord_v11);
   case 10: return sizeof(struct BounceSessionRecord_v10);
   case 9:  return sizeof(struct BounceSessionRecord_v9);
@@ -184,6 +192,10 @@ enum BounceRecordStatus bounce_record_decode(const void *buf, size_t len,
     memcpy(out, buf, len);
     return BOUNCE_REC_CURRENT;
 
+  case 12:
+    /* v13 without the trailing services grant's privilege list, which
+     * stays empty (a services grant it records gives nothing back until
+     * the session learns its list again, #310). */
   case 11:
     /* v12 without the trailing bsr_kc_id, which stays empty (the revive
      * adopts the login's id). */

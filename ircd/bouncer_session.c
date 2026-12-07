@@ -4955,6 +4955,10 @@ static int bounce_db_write(struct BouncerSession *session, int64_t stamp,
   ircd_strncpy(rec.bsr_oper_name, session->hs_oper_name,
                sizeof(rec.bsr_oper_name));
   rec.bsr_oper_granted_at = (int64_t)session->hs_oper_granted_at;
+  /* A services grant's privilege list (v13+, #310), which the restart
+   * restore gives back in place of an Operator block's. */
+  ircd_strncpy(rec.bsr_svc_privs, session->hs_svc_privs,
+               sizeof(rec.bsr_svc_privs));
 
   /* Server notice mask (v11+): the live one while a socket holds the
    * session, otherwise the one bounce_hold_client() kept (the held
@@ -6112,6 +6116,10 @@ int bounce_db_restore(void)
     ircd_strncpy(session->hs_oper_name, rec->bsr_oper_name,
                  sizeof(session->hs_oper_name));
     session->hs_oper_granted_at = (time_t)rec->bsr_oper_granted_at;
+    /* A services grant's privilege list (v13+, #310; empty from an older
+     * record, which gives nothing back). */
+    ircd_strncpy(session->hs_svc_privs, rec->bsr_svc_privs,
+                 sizeof(session->hs_svc_privs));
     /* The session's own server notice mask (v11+), which the grant below
      * restores in place of the O:line default. */
     session->hs_snomask = rec->bsr_snomask;
@@ -6119,8 +6127,9 @@ int bounce_db_restore(void)
 
     /* If the session had an oper grant when persisted, re-apply it to
      * the just-created ghost so the held identity carries oper rights
-     * across restart.  No-op when the grant is empty or no local
-     * O:line matches hs_oper_name. */
+     * across restart: an /OPER grant from the local O:line of its name
+     * (none: nothing), a services grant from the list kept with it (none:
+     * nothing).  Its N and PRIVS lines carry it at the burst. */
     if (session->hs_oper_name[0])
       bounce_apply_oper_grant(ghost, session, 1);
 

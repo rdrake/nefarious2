@@ -141,7 +141,7 @@ struct BounceConnHistory {
 };
 
 /** Current version of the on-disk bouncer session record. */
-#define BOUNCER_DB_VERSION 12
+#define BOUNCER_DB_VERSION 13
 
 /** Room for a services oper grant's privilege list, space-separated names
  * (every privilege of the table is under 500 bytes). */
@@ -243,6 +243,15 @@ struct BounceSessionRecord {
    * it a restored ghost carried no id until it revived, and its restore
    * burst introduced it without one. */
   char     bsr_kc_id[ACCOUNT_ID_LEN + 1];
+  /* v12's tail padding, named: the v13 fields start at v12's whole size,
+   * so a v12 record is a prefix of a v13 one (bouncer_record.c checks it
+   * at compile time). */
+  char     bsr_pad_v12[1];
+  /* The privilege list of a services oper grant (v13+; bsr_oper_name is
+   * BOUNCE_SERVICES_GRANT, #310): space-separated privilege names, which
+   * the restart restore gives the ghost.  "" = none known (every pre-v13
+   * record): nothing is given back. */
+  char     bsr_svc_privs[BOUNCE_SVC_PRIVS_LEN];
 };
 
 /** Frozen v11 layout for migration reads.  Do not modify — must mirror
@@ -310,6 +319,15 @@ struct BounceSessionRecord_v11 {
    * bsr_snomask_known (every pre-v11 record) means none was recorded. */
   uint32_t bsr_snomask;
   uint32_t bsr_snomask_known;
+};
+
+/** Frozen v12 layout for migration reads.  Do not modify — must mirror
+ * the on-disk layout produced by code with BOUNCER_DB_VERSION=12: v11 and
+ * the compact Keycloak id.  v13 only appends the services grant's
+ * privilege list, so a v12 record is a prefix of a v13 one. */
+struct BounceSessionRecord_v12 {
+  struct BounceSessionRecord_v11 v11;
+  char     bsr_kc_id[ACCOUNT_ID_LEN + 1];
 };
 
 /** Frozen v10 layout for migration reads.  Do not modify — must mirror
