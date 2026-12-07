@@ -4055,6 +4055,106 @@ static void bxm_body_ctags_only_whole(void **s)
   assert_false(bounce_bxm_body_ctags_sendable(10, 0));
 }
 
+/* The session's oper grant (#310): an /OPER grant names its Operator
+ * block; a grant made by services is recorded under the services marker,
+ * with the privileges that came with it. */
+
+static void grant_kind_reads_the_recorded_name(void **s)
+{
+  (void)s;
+  assert_int_equal(bounce_grant_kind(NULL), BOUNCE_GRANT_NONE);
+  assert_int_equal(bounce_grant_kind(""), BOUNCE_GRANT_NONE);
+  assert_int_equal(bounce_grant_kind("netadmin"), BOUNCE_GRANT_BLOCK);
+  assert_int_equal(bounce_grant_kind(BOUNCE_SERVICES_GRANT),
+                   BOUNCE_GRANT_SERVICES);
+  /* The marker is one that no BS O receiver of any build reads as an
+   * Operator block it could find. */
+  assert_string_equal(BOUNCE_SERVICES_GRANT, "*");
+  /* Only the marker itself, not a name that starts with it. */
+  assert_int_equal(bounce_grant_kind("*x"), BOUNCE_GRANT_BLOCK);
+}
+
+static void services_plus_o_on_our_user_is_recorded(void **s)
+{
+  (void)s;
+  /* X3's auto-oper: a U-lined server's MODE +o on our user (a live
+   * primary or a held ghost), which was no oper. */
+  assert_true(bounce_services_grant_records(1, 1, 0, 1));
+}
+
+static void only_services_plus_o_on_our_user_is_recorded(void **s)
+{
+  (void)s;
+  /* Not services: an /OPER records its own grant (m_oper.c), a device's
+   * mode line is its server's. */
+  assert_false(bounce_services_grant_records(0, 1, 0, 1));
+  /* Another server's user: its own server records it and says so (BS O). */
+  assert_false(bounce_services_grant_records(1, 0, 0, 1));
+  /* Already an oper: the grant it holds stays the session's. */
+  assert_false(bounce_services_grant_records(1, 1, 1, 1));
+  /* No +o: nothing to record (a -o clears whatever grant there was, from
+   * any source, in set_user_mode). */
+  assert_false(bounce_services_grant_records(1, 1, 1, 0));
+  assert_false(bounce_services_grant_records(1, 1, 0, 0));
+}
+
+static void regrant_needs_our_connection_that_is_no_oper(void **s)
+{
+  (void)s;
+  assert_int_equal(bounce_regrant_action(BOUNCE_GRANT_SERVICES, 0, 0, 0, 1),
+                   BOUNCE_REGRANT_NONE);          /* not ours */
+  assert_int_equal(bounce_regrant_action(BOUNCE_GRANT_SERVICES, 1, 1, 0, 1),
+                   BOUNCE_REGRANT_NONE);          /* already an oper */
+  assert_int_equal(bounce_regrant_action(BOUNCE_GRANT_NONE, 1, 0, 1, 1),
+                   BOUNCE_REGRANT_NONE);          /* no grant */
+}
+
+static void services_grant_comes_back_on_every_path(void **s)
+{
+  (void)s;
+  /* Promote, BX P, revive (restore 0) and the restart restore (1): the
+   * privileges are the session's own, never an Operator block's. */
+  assert_int_equal(bounce_regrant_action(BOUNCE_GRANT_SERVICES, 1, 0, 0, 1),
+                   BOUNCE_REGRANT_SERVICES);
+  assert_int_equal(bounce_regrant_action(BOUNCE_GRANT_SERVICES, 1, 0, 1, 1),
+                   BOUNCE_REGRANT_SERVICES);
+}
+
+static void services_grant_without_privileges_fails_closed(void **s)
+{
+  (void)s;
+  /* +o with no privilege list is an oper that can do nothing (517); the
+   * session keeps the grant for a server that knows its list. */
+  assert_int_equal(bounce_regrant_action(BOUNCE_GRANT_SERVICES, 1, 0, 0, 0),
+                   BOUNCE_REGRANT_NONE);
+  assert_int_equal(bounce_regrant_action(BOUNCE_GRANT_SERVICES, 1, 0, 1, 0),
+                   BOUNCE_REGRANT_NONE);
+}
+
+static void block_grant_comes_back_only_at_restore(void **s)
+{
+  (void)s;
+  /* No server derives a grant's privileges from its own Operator block
+   * but the holder's restart (user, 2026-11-23). */
+  assert_int_equal(bounce_regrant_action(BOUNCE_GRANT_BLOCK, 1, 0, 1, 0),
+                   BOUNCE_REGRANT_BLOCK);
+  assert_int_equal(bounce_regrant_action(BOUNCE_GRANT_BLOCK, 1, 0, 0, 1),
+                   BOUNCE_REGRANT_NONE);
+}
+
+static void services_privileges_are_taken_from_an_oper(void **s)
+{
+  (void)s;
+  /* The list a services grant keeps is read off a member that is an oper
+   * and holds one; never off a non-oper (its list is nobody's) and never
+   * for a block grant (its list is the block's). */
+  assert_true(bounce_services_privs_take(BOUNCE_GRANT_SERVICES, 1, 1));
+  assert_false(bounce_services_privs_take(BOUNCE_GRANT_SERVICES, 0, 1));
+  assert_false(bounce_services_privs_take(BOUNCE_GRANT_SERVICES, 1, 0));
+  assert_false(bounce_services_privs_take(BOUNCE_GRANT_BLOCK, 1, 1));
+  assert_false(bounce_services_privs_take(BOUNCE_GRANT_NONE, 1, 1));
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -4322,6 +4422,14 @@ int main(void)
     cmocka_unit_test(merge_loser_swaps_only_when_its_demote_can_run),
     cmocka_unit_test(merge_of_another_keycloak_user_is_classic_on_both_sides),
     cmocka_unit_test(merge_loser_with_a_dying_primary_is_classic),
+    cmocka_unit_test(grant_kind_reads_the_recorded_name),
+    cmocka_unit_test(services_plus_o_on_our_user_is_recorded),
+    cmocka_unit_test(only_services_plus_o_on_our_user_is_recorded),
+    cmocka_unit_test(regrant_needs_our_connection_that_is_no_oper),
+    cmocka_unit_test(services_grant_comes_back_on_every_path),
+    cmocka_unit_test(services_grant_without_privileges_fails_closed),
+    cmocka_unit_test(block_grant_comes_back_only_at_restore),
+    cmocka_unit_test(services_privileges_are_taken_from_an_oper),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

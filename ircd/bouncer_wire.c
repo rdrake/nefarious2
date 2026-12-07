@@ -1268,3 +1268,41 @@ int bounce_bxm_body_ctags_sendable(size_t ctags_len, int line_fits)
 {
   return ctags_len > 0 && ctags_len <= BX_M_BODY_CTAGS_MAX && line_fits;
 }
+
+enum bounce_grant_kind bounce_grant_kind(const char *recorded)
+{
+  if (!recorded || !*recorded)
+    return BOUNCE_GRANT_NONE;
+  if (0 == strcmp(recorded, BOUNCE_SERVICES_GRANT))
+    return BOUNCE_GRANT_SERVICES;
+  return BOUNCE_GRANT_BLOCK;
+}
+
+int bounce_services_grant_records(int by_services, int target_ours,
+                                  int was_oper, int is_oper)
+{
+  return by_services && target_ours && !was_oper && is_oper;
+}
+
+enum bounce_regrant bounce_regrant_action(enum bounce_grant_kind kind,
+                                          int target_ours, int target_oper,
+                                          int restore, int privs_known)
+{
+  if (!target_ours || target_oper)
+    return BOUNCE_REGRANT_NONE;
+  switch (kind) {
+  case BOUNCE_GRANT_SERVICES:
+    return privs_known ? BOUNCE_REGRANT_SERVICES : BOUNCE_REGRANT_NONE;
+  case BOUNCE_GRANT_BLOCK:
+    return restore ? BOUNCE_REGRANT_BLOCK : BOUNCE_REGRANT_NONE;
+  case BOUNCE_GRANT_NONE:
+    break;
+  }
+  return BOUNCE_REGRANT_NONE;
+}
+
+int bounce_services_privs_take(enum bounce_grant_kind kind, int from_oper,
+                               int from_privs)
+{
+  return kind == BOUNCE_GRANT_SERVICES && from_oper && from_privs;
+}

@@ -470,6 +470,7 @@ void do_oper(struct Client* cptr, struct Client* sptr, struct ConfItem* aconf, i
       ircd_strncpy(sess->hs_oper_name, aconf->name,
                    sizeof(sess->hs_oper_name));
       sess->hs_oper_granted_at = CurrentTime;
+      sess->hs_svc_privs[0] = '\0';   /* not a services grant (#310) */
       bounce_mark_dirty(sptr);
       bounce_broadcast(sess, 'O', aconf->name);
     }

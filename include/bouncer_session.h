@@ -143,6 +143,10 @@ struct BounceConnHistory {
 /** Current version of the on-disk bouncer session record. */
 #define BOUNCER_DB_VERSION 12
 
+/** Room for a services oper grant's privilege list, space-separated names
+ * (every privilege of the table is under 500 bytes). */
+#define BOUNCE_SVC_PRIVS_LEN 640
+
 /** Persisted alias roster entry (v8+).  Records "this session has an
  * alias on server YY with numeric NNN, last active at T, with caps C."
  * On restore, peers' BS A bursts confirm/repopulate runtime state;
@@ -692,6 +696,12 @@ struct BouncerSession {
    * the session is not opered. */
   char hs_oper_name[NICKLEN + 1];
   time_t hs_oper_granted_at;
+  /* The privilege list of a services grant (hs_oper_name is
+   * BOUNCE_SERVICES_GRANT, #310): space-separated privilege names, as the
+   * session's oper primary holds them (bounce_services_privs_note()).  A
+   * member that comes up without the session's oper state is given this
+   * list; "" when none is known (no grant is given back then). */
+  char hs_svc_privs[BOUNCE_SVC_PRIVS_LEN];
   /* The session's server notice mask.  close_connection() zeroes a
    * held socket's mask but leaves its modes, +s included, so
    * bounce_hold_client() keeps it here for the revive to give back;
@@ -1201,6 +1211,12 @@ extern void bounce_session_snomask_again(struct Client *member);
  * session the primary's list, as the mode mirror does at a mode change.
  * A no-op for a client that is in no session. */
 extern void bounce_member_privs_changed(struct Client *member);
+/** Record a U-lined server's +o of session member @a acptr, ours, as the
+ * session's services oper grant (#310); called at the end of
+ * set_user_mode() with the target's flags before the change. */
+extern void bounce_note_services_oper(struct Client *cptr, struct Client *sptr,
+                                      struct Client *acptr,
+                                      const struct Flags *before);
 /** bounce_sync_session_umodes(), with one more connection copied but not
  * told: @a untold, a connection still in its registration burst, which
  * hears its modes once, from its sign-on mode line (send_umode_signon()).

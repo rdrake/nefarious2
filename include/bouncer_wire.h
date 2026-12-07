@@ -2214,4 +2214,73 @@ extern const char *bounce_bxm_start_ctags(const struct bounce_bx_event *ev,
  * @param[in] line_fits  The untagged start line with the parameter fits. */
 extern int bounce_bxm_body_ctags_sendable(size_t ctags_len, int line_fits);
 
+/** The opername a session records for oper status that services gave
+ * one of its members (#310): a U-lined server's MODE +o, with the
+ * privileges its PRIVS line brought.  It names no Operator block, and no
+ * BS O receiver of any build finds a block by it: an older one records
+ * it, shows it in CHECK, clears it at a -o, and at its restart finds no
+ * block of that name and grants nothing (fails closed). */
+#define BOUNCE_SERVICES_GRANT "*"
+
+/** What a session's recorded oper grant is. */
+enum bounce_grant_kind {
+  BOUNCE_GRANT_NONE,      /**< Not opered. */
+  BOUNCE_GRANT_BLOCK,     /**< /OPER: the name of the Operator block. */
+  BOUNCE_GRANT_SERVICES   /**< Services: BOUNCE_SERVICES_GRANT. */
+};
+
+/** The kind of the grant recorded under @a recorded (hs_oper_name).
+ * @param[in] recorded The recorded opername, or NULL. */
+extern enum bounce_grant_kind bounce_grant_kind(const char *recorded);
+
+/** Does a user mode change record a services grant on its target's
+ * session?  Only a U-lined server's +o of our own user (a live primary or
+ * a held ghost) that was no oper: X3's auto-oper.  An /OPER records its
+ * own grant; another server's user is recorded by its own server, which
+ * says so by BS O; a -o clears the grant from any source.
+ * @param[in] by_services The change came from a U-lined server.
+ * @param[in] target_ours The target is a client of ours (MyConnect).
+ * @param[in] was_oper    The target was a global oper before the change.
+ * @param[in] is_oper     The target is a global oper after it.
+ * @return 1 to record the services grant, else 0. */
+extern int bounce_services_grant_records(int by_services, int target_ours,
+                                         int was_oper, int is_oper);
+
+/** What giving a session's grant back to a member does. */
+enum bounce_regrant {
+  BOUNCE_REGRANT_NONE,      /**< Nothing. */
+  BOUNCE_REGRANT_BLOCK,     /**< From this server's Operator block of the
+                                 recorded name. */
+  BOUNCE_REGRANT_SERVICES   /**< From the session's own privilege list. */
+};
+
+/** Does a connection that has just become its session's primary (a
+ * promote, a BX P install, a revive) or a ghost restored from the record
+ * get the session's oper grant back?  Only our own connection that is no
+ * oper.  A services grant comes back on every one of those paths, from the
+ * privilege list the session kept (none known: nothing -- an oper with no
+ * privileges can do nothing).  An /OPER grant comes back only at the
+ * holder's restart, from this server's block of its name: no other path
+ * derives a grant's privileges from this server's blocks (user,
+ * 2026-11-23), the promoted connection already holds the session's oper
+ * state there (bounce_copy_privs()).
+ * @param[in] kind        The session's grant.
+ * @param[in] target_ours The connection is ours (MyConnect).
+ * @param[in] target_oper It is an oper already (IsAnOper).
+ * @param[in] restore     The restart restore of a ghost.
+ * @param[in] privs_known The session holds a services privilege list. */
+extern enum bounce_regrant bounce_regrant_action(enum bounce_grant_kind kind,
+                                                 int target_ours,
+                                                 int target_oper, int restore,
+                                                 int privs_known);
+
+/** Is a member's privilege list the session's services grant's list?
+ * Only for a services grant, and only off a member that is an oper and
+ * holds a list (a non-oper's list is nobody's).
+ * @param[in] kind       The session's grant.
+ * @param[in] from_oper  The member is an oper (IsAnOper).
+ * @param[in] from_privs The member holds any privilege. */
+extern int bounce_services_privs_take(enum bounce_grant_kind kind,
+                                      int from_oper, int from_privs);
+
 #endif /* INCLUDED_bouncer_wire_h */

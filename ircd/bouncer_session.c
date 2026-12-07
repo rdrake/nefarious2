@@ -5243,7 +5243,13 @@ static void bounce_count_converted(struct Client *c,
  * (revive) and bounce_promote_alias (in-server promote) to re-grant
  * oper to the new primary from the session's stored grant. */
 static void bounce_apply_oper_grant(struct Client *cptr,
-                                     struct BouncerSession *sess);
+                                     struct BouncerSession *sess,
+                                     int restore);
+/* Forward decl: the services grant (#310) given back to a new primary of
+ * ours that came up without it, by promote, BX P and revive. */
+static void bounce_regrant_session_oper(struct Client *cptr,
+                                        struct BouncerSession *sess,
+                                        int tell);
 /* Forward decl — defined alongside its siblings further down.  Used
  * by bounce_handle_bs's case 'O' to apply (or clear) a session's
  * oper grant on every locally-attached member when the change
@@ -6116,7 +6122,7 @@ int bounce_db_restore(void)
      * across restart.  No-op when the grant is empty or no local
      * O:line matches hs_oper_name. */
     if (session->hs_oper_name[0])
-      bounce_apply_oper_grant(ghost, session);
+      bounce_apply_oper_grant(ghost, session, 1);
 
     /* Session-level aggregate counters */
     session->hs_agg_sendB    = rec->bsr_agg_sendB;
@@ -8922,6 +8928,11 @@ int bounce_promote_alias(struct BouncerSession *session, int local_only)
   if (old_primary)
     remove_user_from_all_channels(old_primary);
 
+  /* Our promoted device carries the session's services oper grant, if it
+   * came up without it (#310); after the BX P that names it. */
+  if (MyConnect(alias) && session->hs_client == alias)
+    bounce_regrant_session_oper(alias, session, 1);
+
   return 0;
 }
 
@@ -10331,6 +10342,11 @@ int bounce_revive(struct BouncerSession *session, struct Client *temp)
    * post-revive N or JOIN replay needed; BS A links the session to
    * hs_client, and that's it. */
   bounce_broadcast(session, 'A', cli_yxx(ghost));
+
+  /* A ghost that comes back without the session's services oper grant
+   * gets it (#310).  The connection is told by its welcome
+   * (send_umode_signon), the network here. */
+  bounce_regrant_session_oper(ghost, session, 0);
 
   log_write(LS_USER, L_TRACE, 0,
             "Bouncer: ghost %s %s via socket transplant for session %s",
@@ -13216,38 +13232,94 @@ static struct ConfItem *find_oper_conf_by_name(const char *opername)
   return NULL;
 }
 
-/** Re-apply the session's oper grant to @a cptr, which has just become
- * a local primary (via promote or revival).  No-op if the session has
- * no grant, @a cptr isn't local, or no local O:line matches the grant
- * opername (config may have changed since the grant was made — fail
- * open: the new primary stays non-oper, the session retains the grant
- * for any future server that does have a matching O:line). */
-static void bounce_apply_oper_grant(struct Client *cptr,
-                                     struct BouncerSession *sess)
+/** Keep @a from's privilege list as the list of @a sess's services grant
+ * (#310), when the session's grant is one and @a from is an oper holding a
+ * list (bounce_services_privs_take()): the list that came with the +o (a
+ * PRIVS line before it, or after it), and every later change of it.  It is
+ * what a member that comes up without the session's oper state is given
+ * (bounce_apply_oper_grant()). */
+static void bounce_services_privs_note(struct BouncerSession *sess,
+                                       struct Client *from)
 {
-  struct ConfItem *aconf;
-  if (!cptr || !sess || !MyConnect(cptr) || !IsUser(cptr))
+  const char *names;
+
+  if (!sess || !from || !IsUser(from))
     return;
-  if (!sess->hs_oper_name[0])
+  names = client_print_privs(from);
+  if (!bounce_services_privs_take(bounce_grant_kind(sess->hs_oper_name),
+                                  IsAnOper(from) ? 1 : 0, names[0] != '\0'))
     return;
-  if (IsOper(cptr))
-    return;   /* already opered — sync path will have populated privs */
-  aconf = find_oper_conf_by_name(sess->hs_oper_name);
-  if (!aconf)
+  if (0 == strcmp(names, sess->hs_svc_privs))
     return;
-  /* client_set_privs() early-returns if the client isn't already
-   * IsAnOper.  do_oper() works around this by SetOper/ClearOper
-   * bracketing the call; mirror that here.  Without the bracket, no
-   * privs land on @a cptr, HasPriv(PRIV_PROPAGATE) is false below, the
-   * else branch runs SetLocOp, and the resumed session comes back as
-   * LocalOp (+O) instead of global oper (+o) — silently demoted on
-   * every restart.  mo_oper short-circuits subsequent /OPER attempts
-   * to a bare RPL_YOUREOPER (m_oper.c:557), so the user has no way to
-   * recover their original grant. */
-  SetOper(cptr);
-  client_set_privs(cptr, aconf);
-  ClearOper(cptr);
-  if (HasPriv(cptr, PRIV_PROPAGATE)) {
+  ircd_strncpy(sess->hs_svc_privs, names, sizeof(sess->hs_svc_privs));
+  bounce_session_mark_dirty(sess);
+}
+
+/** Give @a cptr the privilege list @a names (space-separated privilege
+ * names, as client_print_privs() writes them) and nothing else. */
+static void bounce_put_privs(struct Client *cptr, const char *names)
+{
+  char buf[BOUNCE_SVC_PRIVS_LEN];
+  char *p = NULL;
+  char *name;
+
+  memset(&cli_privs(cptr), 0, sizeof(cli_privs(cptr)));
+  ircd_strncpy(buf, names, sizeof(buf));
+  for (name = ircd_strtok(&p, buf, " "); name; name = ircd_strtok(&p, 0, " "))
+    client_modify_priv_by_name(cptr, name, PRIV_ADD);
+}
+
+/** Re-apply the session's oper grant to @a cptr, which has just become
+ * a local primary (promote, a BX P install, a revive) or is a ghost the
+ * restart restore made (@a restore).  bounce_regrant_action() decides:
+ * nothing for a connection that is not ours or is an oper already;
+ *  - a services grant (#310): the privilege list the session kept with it
+ *    (none kept: nothing -- the session keeps the grant for a server that
+ *    knows the list);
+ *  - an /OPER grant, at the restore only: this server's Operator block of
+ *    the recorded name (none here: nothing; the config may have changed
+ *    since -- fail closed, the session keeps the grant for a server that
+ *    has the block).
+ * The caller announces it where the connection is known to the network
+ * (bounce_regrant_session_oper()); the restore's ghost is introduced
+ * later, with its +o and its PRIVS line. */
+static void bounce_apply_oper_grant(struct Client *cptr,
+                                     struct BouncerSession *sess,
+                                     int restore)
+{
+  struct ConfItem *aconf = NULL;
+  enum bounce_regrant action;
+
+  if (!cptr || !sess || !IsUser(cptr))
+    return;
+  action = bounce_regrant_action(bounce_grant_kind(sess->hs_oper_name),
+                                 MyConnect(cptr) ? 1 : 0,
+                                 IsAnOper(cptr) ? 1 : 0, restore,
+                                 sess->hs_svc_privs[0] != '\0');
+  if (action == BOUNCE_REGRANT_NONE)
+    return;
+  if (action == BOUNCE_REGRANT_BLOCK) {
+    aconf = find_oper_conf_by_name(sess->hs_oper_name);
+    if (!aconf)
+      return;
+    /* client_set_privs() early-returns if the client isn't already
+     * IsAnOper.  do_oper() works around this by SetOper/ClearOper
+     * bracketing the call; mirror that here.  Without the bracket, no
+     * privs land on @a cptr, HasPriv(PRIV_PROPAGATE) is false below, the
+     * else branch runs SetLocOp, and the resumed session comes back as
+     * LocalOp (+O) instead of global oper (+o) — silently demoted on
+     * every restart.  mo_oper short-circuits subsequent /OPER attempts
+     * to a bare RPL_YOUREOPER (m_oper.c:557), so the user has no way to
+     * recover their original grant. */
+    SetOper(cptr);
+    client_set_privs(cptr, aconf);
+    ClearOper(cptr);
+  } else {
+    /* The services grant's own list.  It was a +o, a global oper, whether
+     * the list services sent has PROPAGATE or not. */
+    bounce_put_privs(cptr, sess->hs_svc_privs);
+  }
+  if (action == BOUNCE_REGRANT_SERVICES || HasPriv(cptr, PRIV_PROPAGATE)) {
     SetOper(cptr);
     if (HasPriv(cptr, PRIV_ADMIN))
       SetAdmin(cptr);
@@ -13276,10 +13348,11 @@ static void bounce_apply_oper_grant(struct Client *cptr,
        * 2026-10-21: the mask comes back wherever +o does). */
       mask = sess->hs_snomask & SNO_ALL;
     } else {
-      /* None recorded (a pre-v11 record): the O:line's, added to what
-       * the client holds, as do_oper does; the session records it, so a
-       * BX C answer and a later hold carry it. */
-      mask = (ConfSnoMask(aconf) | aconf->snomask) & SNO_ALL;
+      /* None recorded (a pre-v11 record, or a services grant never
+       * given a mask): the O:line's -- services have none, the oper
+       * default -- added to what the client holds, as do_oper does; the
+       * session records it, so a BX C answer and a later hold carry it. */
+      mask = aconf ? (ConfSnoMask(aconf) | aconf->snomask) & SNO_ALL : 0;
       if (!mask)
         mask = feature_int(FEAT_SNOMASK_OPERDEFAULT);
       if (!IsBouncerHold(cptr))
@@ -13297,11 +13370,87 @@ static void bounce_apply_oper_grant(struct Client *cptr,
     if (!IsBouncerHold(cptr))
       set_snomask(cptr, mask, SNO_SET);
   }
-  if (cli_user(cptr)) {
+  /* The opername is the Operator block's; a services grant names none. */
+  if (aconf && cli_user(cptr)) {
     if (cli_user(cptr)->opername)
       MyFree(cli_user(cptr)->opername);
     DupString(cli_user(cptr)->opername, sess->hs_oper_name);
   }
+}
+
+/** Give @a cptr, our connection that has just become its session's
+ * primary (a promote, a BX P install, a revive), the session's services
+ * oper grant if it came up without it (#310), and tell everyone.
+ *
+ * A connection is normally in step with the session's oper state before
+ * it becomes the primary (bounce_copy_privs()).  One that is not -- its
+ * copy missed the session's mode line, or a revived ghost that was
+ * restored without the list -- came up without +o while services (X3
+ * auto-opers only at a login, which a session member never repeats) and
+ * the network still saw the session's nick opered.  An /OPER grant is not
+ * given back here: its privileges would be this server's block's (user,
+ * 2026-11-23).
+ *
+ * The network learns the list first (its copies of a member that was no
+ * oper hold none: bounce_copy_privs()) and the +o after it, as an /OPER
+ * announces them;
+ * then the session's other members are synced and told; with @a tell the
+ * connection itself is told its modes (a revive's welcome reports them
+ * instead). */
+static void bounce_regrant_session_oper(struct Client *cptr,
+                                        struct BouncerSession *sess,
+                                        int tell)
+{
+  struct Flags before;
+
+  if (!cptr || !sess || !MyUser(cptr)
+      || bounce_grant_kind(sess->hs_oper_name) != BOUNCE_GRANT_SERVICES)
+    return;
+  before = cli_flags(cptr);
+  bounce_apply_oper_grant(cptr, sess, 0);
+  if (!IsAnOper(cptr))
+    return;
+  log_write(LS_USER, L_INFO, 0, "Bouncer: %s came up as the primary of %s's "
+            "session %s without the session's services oper grant: given "
+            "back", cli_name(cptr), sess->hs_account, sess->hs_sessid);
+  client_sendtoserv_privs(cptr);
+  send_umode_out(tell ? cptr : NULL, cptr, &before, 1);
+  bounce_sync_session_umodes(cptr, NULL, cptr);
+}
+
+/** A user mode change on our user @a acptr by @a sptr (over link @a cptr)
+ * is over (set_user_mode()): a U-lined server's +o of a session member
+ * that was no oper (@a before: its flags before the change) is recorded
+ * as the session's oper grant, under the services marker, with the
+ * privilege list that came with it (#310), and every server is told
+ * (BS O), as an /OPER grant is.  The list is taken again from the primary
+ * whenever it changes (bounce_member_privs_changed()). */
+void bounce_note_services_oper(struct Client *cptr, struct Client *sptr,
+                               struct Client *acptr,
+                               const struct Flags *before)
+{
+  struct BouncerSession *sess;
+  int by_services;
+
+  if (!acptr || !IsUser(acptr) || !before)
+    return;
+  by_services = sptr && IsServer(sptr) && cptr && IsServer(cptr)
+                && find_conf_byhost(cli_confs(cptr), cli_name(sptr),
+                                    CONF_UWORLD) != NULL;
+  if (!bounce_services_grant_records(by_services, MyConnect(acptr) ? 1 : 0,
+                                     FlagHas(before, FLAG_OPER) ? 1 : 0,
+                                     IsOper(acptr) ? 1 : 0))
+    return;
+  sess = bounce_get_session(acptr);
+  if (!sess)
+    return;
+  ircd_strncpy(sess->hs_oper_name, BOUNCE_SERVICES_GRANT,
+               sizeof(sess->hs_oper_name));
+  sess->hs_oper_granted_at = CurrentTime;
+  sess->hs_svc_privs[0] = '\0';
+  bounce_services_privs_note(sess, acptr);
+  bounce_session_mark_dirty(sess);
+  bounce_broadcast(sess, 'O', BOUNCE_SERVICES_GRANT);
 }
 
 /** Record on @a sess the oper grant another server announced (BS O):
@@ -13339,10 +13488,17 @@ static void bounce_apply_remote_oper_grant(struct Client *cptr,
     changed = 0 != strcmp(sess->hs_oper_name, opername);
     ircd_strncpy(sess->hs_oper_name, opername, sizeof(sess->hs_oper_name));
     sess->hs_oper_granted_at = granted_at ? granted_at : CurrentTime;
+    /* A services grant's list is not on the BS O line: it is the one the
+     * PRIVS lines of services gave our copy of the primary (before its
+     * +o; one after it is taken by bounce_member_privs_changed()). */
+    if (changed)
+      sess->hs_svc_privs[0] = '\0';
+    bounce_services_privs_note(sess, sess->hs_client);
   } else {
     changed = sess->hs_oper_name[0] != '\0';
     sess->hs_oper_name[0] = '\0';
     sess->hs_oper_granted_at = 0;
+    sess->hs_svc_privs[0] = '\0';
   }
   /* Keyed on the session itself (bounce_mark_dirty gates on
    * BOUNCE_ACTIVE, and this path runs for HOLDING sessions too).  A
@@ -13423,6 +13579,8 @@ void bounce_member_privs_changed(struct Client *member)
   if (!sess || !(primary = sess->hs_client) || !IsUser(primary)
       || !IsAnOper(primary))
     return;
+  /* The primary's list is a services grant's list (#310). */
+  bounce_services_privs_note(sess, primary);
   for (i = 0; i < sess->hs_alias_count; i++) {
     struct Client *alias = findNUser(sess->hs_aliases[i].ba_numeric);
 
@@ -14203,6 +14361,16 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
    * the client is read after the old face's exit). */
   if (restate_la > 0)
     bounce_emit_last_active(restate_numeric, restate_la);
+
+  /* ... and the session's services oper grant, if our new primary came up
+   * without it (#310).  Looked up again: nothing is read of the install's
+   * pointers after the old face's exit. */
+  if (restate_la > 0) {
+    struct Client *installed = findNUser(restate_numeric);
+
+    if (installed)
+      bounce_regrant_session_oper(installed, bounce_get_session(installed), 1);
+  }
 
   return 0;
 }

@@ -3352,6 +3352,7 @@ int set_user_mode(struct Client *cptr, struct Client *sptr, int parc,
           if (_oper_sess && _oper_sess->hs_oper_name[0]) {
             _oper_sess->hs_oper_name[0] = '\0';
             _oper_sess->hs_oper_granted_at = 0;
+            _oper_sess->hs_svc_privs[0] = '\0';
             /* Written at once, durably, keyed on the session (a held
              * ghost's too): a record still carrying the revoked grant
              * would give it back at a restart, a crash restore
@@ -3383,6 +3384,7 @@ int set_user_mode(struct Client *cptr, struct Client *sptr, int parc,
           if (_oper_sess && _oper_sess->hs_oper_name[0]) {
             _oper_sess->hs_oper_name[0] = '\0';
             _oper_sess->hs_oper_granted_at = 0;
+            _oper_sess->hs_svc_privs[0] = '\0';
             /* Written at once, durably (see the -o branch above). */
             bounce_session_persist_now(_oper_sess, 1);
             bounce_broadcast(_oper_sess, 'O', NULL);
@@ -3953,6 +3955,9 @@ int set_user_mode(struct Client *cptr, struct Client *sptr, int parc,
    * Must be after mode application so aliases reflect the new state. */
   bounce_sync_session_umodes(acptr, &setflags,
                              MyUser(cptr) ? cptr : (force ? acptr : NULL));
+  /* Services opering a session member (X3's auto-oper) is the session's
+   * grant, kept like an /OPER grant (#310). */
+  bounce_note_services_oper(cptr, sptr, acptr, &setflags);
   /* An alias whose primary is remote holds the mask itself: the mask (and
    * only the mask -- its other flags, FLAG_SSL among them, are its own)
    * goes from it to the primary's server and the other members by BX K;
