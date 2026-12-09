@@ -1,0 +1,442 @@
+/*
+ * md_nostore_cmocka.c - a stamped account row on a server with no
+ * metadata store (M8)
+ *
+ * A server whose store did not open cannot judge a peer's stamped row
+ * ("MD =<account> <stamp> <key> <flags> [:value]") against its own, but
+ * the servers behind it still need the row.  These cases hold
+ * ms_metadata to that, on the REAL code:
+ *
+ *  - with no store, a live row and a tombstone are applied to memory and
+ *    relayed on, unchanged, to every other link; a delete is told as the
+ *    entry it removes was visible, and to nobody when none was held;
+ *  - with a store, the merge decides, as before: a row it keeps the local
+ *    version over (0), or one it could not store (-1), is not relayed.
+ *
+ * m_metadata.c is included, compiled with -ffunction-sections and linked
+ * with --gc-sections (as md_batch_fail_cmocka does), with the real
+ * metadata_lww.o; what the handler reaches of the rest of the ircd is the
+ * test's, below.
+ */
+#include "config.h"
+
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <cmocka.h>
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wcomment"
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#pragma GCC diagnostic ignored "-Wunused-but-set-variable"
+#include "../m_metadata.c"
+#pragma GCC diagnostic pop
+
+#define NOW_MS 1700000000000ULL
+
+/* ------------------------------------------------------------------ */
+/* The ircd around ms_metadata                                         */
+/* ------------------------------------------------------------------ */
+
+struct Client me;
+struct Client *GlobalClientList;
+struct Client *LocalClientArray[MAXCONNECTIONS];
+int HighestFd;
+int log_inassert;
+
+static void never(const char *what)
+{
+  fail_msg("not expected: %s", what);
+}
+
+static int store_up;              /**< metadata_lmdb_is_available() */
+static int merge_answer;          /**< metadata_account_merge() */
+static int merges;
+static struct md_chunk chunk;
+
+static int applied;
+static char applied_value[64];
+static int applied_null;
+static int applied_vis, applied_tell;
+static int emitted;
+static struct Client *emitted_butone;
+static int emitted_tombstone;
+
+int metadata_lmdb_is_available(void) { return store_up; }
+static int stamps_seen;           /**< metadata_stamp_seen() */
+void metadata_stamp_seen(const struct md_stamp *st) { (void)st; stamps_seen++; }
+static int memory_keys, memory_held;   /**< metadata_account_memory_keys() */
+int metadata_account_memory_keys(const char *a, const char *k, int *held)
+{
+  (void)a; (void)k;
+  *held = memory_held;
+  return memory_keys;
+}
+struct md_chunk *mdsync_link_chunk(struct Client *link) { (void)link; return &chunk; }
+uint64_t hlc_wall_clock_ms(void) { return NOW_MS; }
+uint64_t hlc_max_forward_ms(void) { return 60000; }
+int metadata_floor_converts(const char *account, const char *key,
+                            const struct md_version *in, struct md_stamp *floor)
+{
+  (void)account; (void)key; (void)in; (void)floor;
+  return 0;
+}
+int metadata_account_get_version(const char *account, const char *key,
+                                 struct md_version *out, char *valbuf, size_t vlen)
+{
+  (void)account; (void)key; (void)out; (void)valbuf; (void)vlen;
+  return -1;
+}
+int metadata_account_merge(const char *account, const char *key,
+                           const struct md_version *in)
+{
+  (void)account; (void)key; (void)in;
+  merges++;
+  return merge_answer;
+}
+void metadata_account_apply_memory_ex(const char *account, const char *key,
+                                      const char *value, int vis,
+                                      struct Client *quiet,
+                                      struct Client *butone, int tell)
+{
+  (void)account; (void)key; (void)quiet; (void)butone;
+  applied++;
+  applied_vis = vis;
+  applied_tell = tell;
+  applied_null = !value;
+  ircd_strncpy(applied_value, value ? value : "", sizeof(applied_value));
+}
+void metadata_emit_versioned(struct Client *src, struct Client *one,
+                             struct Client *butone, const char *account,
+                             const char *key, const struct md_version *v)
+{
+  (void)src; (void)account; (void)key;
+  assert_null(one);
+  emitted++;
+  emitted_butone = butone;
+  emitted_tombstone = v->tombstone;
+}
+
+/* What the receive check reaches: the ceiling is 100 keys. */
+static int key_counts;             /**< metadata_key_counts() */
+int metadata_key_counts(const char *key, int is_channel) { (void)key; (void)is_channel; return key_counts; }
+int metadata_key_is_server_managed(const char *key) { (void)key; return 0; }
+int metadata_key_ceiling(enum md_holder who) { (void)who; return 100; }
+void debug(int level, const char *form, ...) { (void)level; (void)form; }
+void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
+               const char *fmt, ...)
+{
+  (void)subsys; (void)severity; (void)flags; (void)fmt;
+}
+
+/* The rest of what ms_metadata reaches: not these cases' paths. */
+size_t client_find_by_session_id(const char *s, struct Client **o, size_t m) { never("client_find_by_session_id"); return 0; }
+int feature_int(enum Feature feat) { (void)feat; return 0; }
+struct Membership *find_channel_member(struct Client *c, struct Channel *ch) { never("find_channel_member"); return NULL; }
+struct Membership *find_member_link(struct Channel *ch, const struct Client *c) { never("find_member_link"); return NULL; }
+struct Channel *hSeekChannel(const char *name) { never("hSeekChannel"); return NULL; }
+struct Client *hSeekClient(const char *name, int mask) { never("hSeekClient"); return NULL; }
+void mdsync_answer_pull(struct Client *l, unsigned long s, char sc, char *a[], int n) { never("mdsync_answer_pull"); }
+static int limit_notices;
+void mdsync_limit_notice(struct Client *l, const char *t, const char *k, const char *w) { limit_notices++; }
+void mdsync_on_pull_end(struct Client *l, unsigned long s) { never("mdsync_on_pull_end"); }
+void mdsync_session_miss_notice(struct Client *l, struct Client *s, const char *t,
+                                const char *k, size_t a, size_t b) { never("mdsync_session_miss_notice"); }
+int metadata_account_count_keys(const char *a, int l) { never("metadata_account_count_keys"); return 0; }
+int metadata_account_get(const char *a, const char *k, char *v) { never("metadata_account_get"); return -1; }
+static int live_vis = -1;         /**< the held entry's visibility, -1: none */
+int metadata_account_live_vis(const char *a, const char *k, int *v)
+{
+  (void)a; (void)k;
+  if (live_vis < 0)
+    return 0;
+  *v = live_vis;
+  return 1;
+}
+int metadata_account_put_versioned(const char *a, const char *k, const char *v, int vis,
+                                   const struct md_stamp *st) { never("metadata_account_put_versioned"); return -1; }
+int metadata_burst_lost(struct Client *l, struct Channel *ch) { never("metadata_burst_lost"); return 0; }
+int metadata_channel_floor_converts(struct Channel *ch, const char *k, const struct md_version *in,
+                                    struct md_stamp *f) { never("metadata_channel_floor_converts"); return 0; }
+int metadata_channel_get_version(struct Channel *ch, const char *k, struct md_version *o,
+                                 char *b, size_t l) { never("metadata_channel_get_version"); return -1; }
+int metadata_channel_merge(struct Channel *ch, const char *k, const struct md_version *in,
+                           int *ov) { never("metadata_channel_merge"); return -1; }
+int metadata_count_channel(struct Channel *ch) { never("metadata_count_channel"); return 0; }
+int metadata_count_client(struct Client *c) { never("metadata_count_client"); return 0; }
+void metadata_emit_channel_versioned(struct Client *s, struct Client *o, struct Client *b,
+                                     const char *ch, const char *k,
+                                     const struct md_version *v) { never("metadata_emit_channel_versioned"); }
+int metadata_entry_viewable(struct Client *v, struct Client *o, struct Channel *ch, int vis) { never("metadata_entry_viewable"); return 0; }
+struct MetadataEntry *metadata_get_channel(struct Channel *ch, const char *k) { never("metadata_get_channel"); return NULL; }
+struct MetadataEntry *metadata_get_client(struct Client *c, const char *k) { never("metadata_get_client"); return NULL; }
+enum md_holder metadata_holder_of(const struct Client *c) { never("metadata_holder_of"); return MD_HOLDER_ACCOUNT; }
+int metadata_key_cap(enum md_holder who) { (void)who; return 50; }   /* the notice names it */
+int metadata_set_client(struct Client *c, const char *k, const char *v, int vis) { never("metadata_set_client"); return -1; }
+struct md_stamp metadata_stamp_now(void) { struct md_stamp s = { 0, 0, 0 }; never("metadata_stamp_now"); return s; }
+int metadata_sub_check(struct Client *c, const char *k) { never("metadata_sub_check"); return 0; }
+void sendcmdto_serv_butone_v3(struct Client *f, const char *c, const char *t, struct Client *o,
+                              const char *p, ...) { never("sendcmdto_serv_butone_v3"); }
+void sendrawto_one(struct Client *to, const char *p, ...) { never("sendrawto_one"); }
+
+/* ------------------------------------------------------------------ */
+/* A row from a peer                                                   */
+/* ------------------------------------------------------------------ */
+
+static struct Client peer;
+static unsigned long long next_ms;   /**< each row's stamp, unless at_ms */
+static unsigned long long at_ms;     /**< the next row's stamp, once */
+
+/** "MD =ann <ms>.0.7 avatar <flags> [:value]" from the peer: each row
+ * later than the one before, unless at_ms says otherwise. */
+static void row_from_peer(const char *flags, const char *value)
+{
+  static char buf[6][64];
+  char stamp[40];
+  const char *in[6] = { "AB", "=ann", stamp, "avatar", flags,
+                        value ? value : "" };
+  char *parv[7];
+  int i, parc = value ? 6 : 5;
+
+  snprintf(stamp, sizeof(stamp), "%llu.0.7", at_ms ? at_ms : next_ms++);
+  at_ms = 0;
+
+  for (i = 0; i < parc; i++) {
+    snprintf(buf[i], sizeof(buf[i]), "%s", in[i]);
+    parv[i] = buf[i];
+  }
+  parv[parc] = NULL;
+  applied = emitted = merges = 0;
+  emitted_butone = NULL;
+  assert_int_equal(ms_metadata(&peer, &peer, parc, parv), 0);
+}
+
+static int setup(void **state)
+{
+  int b;
+
+  (void)state;
+  for (b = 0; b < MD_MEM_STAMPS_BUCKETS; b++)
+    while (md_mem_stamps[b]) {
+      struct md_mem_stamp *e = md_mem_stamps[b];
+      md_mem_stamps[b] = e->next;
+      MyFree(e);
+    }
+  md_mem_stamps_n = 0;
+  next_ms = 1700000000000ULL;
+  at_ms = 0;
+  memset(&chunk, 0, sizeof(chunk));
+  store_up = 0;
+  merge_answer = -1;
+  live_vis = -1;
+  stamps_seen = key_counts = memory_keys = memory_held = limit_notices = 0;
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Cases                                                               */
+/* ------------------------------------------------------------------ */
+
+/** No store: the row is applied to memory and relayed past the sender. */
+static void with_no_store_a_row_is_applied_and_relayed(void **state)
+{
+  (void)state;
+  row_from_peer("*", "pic.png");
+  assert_int_equal(merges, 0);
+  assert_int_equal(applied, 1);
+  assert_string_equal(applied_value, "pic.png");
+  assert_int_equal(emitted, 1);
+  assert_ptr_equal(emitted_butone, &peer);
+  assert_int_equal(emitted_tombstone, 0);
+
+  assert_int_equal(applied_tell, 1);
+
+  row_from_peer("D", NULL);                       /* a tombstone */
+  assert_int_equal(applied, 1);
+  assert_true(applied_null);
+  assert_int_equal(emitted, 1);
+  assert_int_equal(emitted_tombstone, 1);
+}
+
+/** No store: a delete is told as the entry it removes was visible (a
+ * private one to the account alone), and to nobody when none was held;
+ * relayed either way. */
+static void with_no_store_a_delete_keeps_its_visibility(void **state)
+{
+  (void)state;
+  live_vis = METADATA_VIS_PRIVATE;
+  row_from_peer("D", NULL);
+  assert_int_equal(applied_vis, METADATA_VIS_PRIVATE);
+  assert_int_equal(applied_tell, 1);
+  assert_int_equal(emitted, 1);
+
+  live_vis = -1;                                  /* nothing held here */
+  row_from_peer("D", NULL);
+  assert_int_equal(applied_tell, 0);
+  assert_int_equal(emitted, 1);
+}
+
+/** No store: a row no later than the last one of the key taken or
+ * written here is dropped -- not applied, not relayed -- as a merge drops
+ * it.  A side that missed a later write relinks and sends its older row;
+ * taking it would undo that write here (and for a mode key flip the
+ * user's mode network-wide). */
+static void with_no_store_an_older_row_is_dropped(void **state)
+{
+  struct md_stamp st = { 1700000001000ULL, 0, 3 };
+
+  (void)state;
+  at_ms = 1700000000500ULL;
+  row_from_peer("*", "new.png");
+  assert_int_equal(applied, 1);
+  assert_int_equal(emitted, 1);
+
+  at_ms = 1700000000100ULL;                       /* the relinked side's */
+  row_from_peer("*", "old.png");
+  assert_int_equal(applied, 0);
+  assert_int_equal(emitted, 0);
+
+  at_ms = 1700000000500ULL;                       /* the same row again */
+  row_from_peer("*", "new.png");
+  assert_int_equal(applied, 0);
+  assert_int_equal(emitted, 0);
+
+  /* A write made here (metadata_account_write notes its stamp) beats a
+   * peer's row stamped before it; the account is matched in any case. */
+  assert_int_equal(metadata_memory_stamp_take("ANN", "avatar", &st), 1);
+  at_ms = 1700000000900ULL;
+  row_from_peer("D", NULL);
+  assert_int_equal(applied, 0);
+  assert_int_equal(emitted, 0);
+
+  at_ms = 1700000001001ULL;                       /* later: taken */
+  row_from_peer("*", "newer.png");
+  assert_int_equal(applied, 1);
+  assert_int_equal(emitted, 1);
+}
+
+/** The chain an account key goes in, as metadata_memory_stamp_take finds
+ * it. */
+static unsigned int stamp_chain(const char *account, const char *key)
+{
+  char name[ACCOUNTLEN + 1 + METADATA_KEY_LEN + 1];
+  size_t al = strlen(account), kl = strlen(key), i;
+  unsigned int h = 2166136261u;
+
+  for (i = 0; i < al; i++)
+    name[i] = ToLower(account[i]);
+  name[al] = '\0';
+  memcpy(name + al + 1, key, kl);
+  for (i = 0; i < al + 1 + kl; i++)
+    h = (h ^ (unsigned char)name[i]) * 16777619u;
+  return h % MD_MEM_STAMPS_BUCKETS;
+}
+
+/** No store, the stamp table full: a new key takes the place of the
+ * oldest-stamped entry of its own chain (that key is judged no more), so
+ * the table never grows past its bound however many keys are written; a
+ * key whose chain is empty still gets an entry (one a chain at most). */
+static void with_no_store_a_full_table_replaces_a_chain_s_oldest(void **state)
+{
+  struct md_stamp old = { 1700000000100ULL, 0, 1 }, newer = { 1700000000200ULL, 0, 1 };
+  struct md_stamp before = { 1700000000050ULL, 0, 1 };
+  char key[32];
+  unsigned int h = stamp_chain("ann", "k0"), n;
+  int i;
+
+  (void)state;
+  assert_int_equal(metadata_memory_stamp_take("ann", "k0", &old), 1);
+  for (i = 1; ; i++) {                            /* a key of the same chain */
+    snprintf(key, sizeof(key), "k%d", i);
+    if (stamp_chain("ann", key) == h)
+      break;
+  }
+  md_mem_stamps_n = MD_MEM_STAMPS_MAX;
+  assert_int_equal(metadata_memory_stamp_take("ann", key, &newer), 1);
+  assert_int_equal(md_mem_stamps_n, MD_MEM_STAMPS_MAX);   /* replaced, not added */
+  assert_int_equal(metadata_memory_stamp_take("ann", key, &old), 0);    /* judged */
+  assert_int_equal(metadata_memory_stamp_take("ann", "k0", &before), 1); /* no more */
+
+  for (i = 1; ; i++) {                            /* a key of an empty chain */
+    snprintf(key, sizeof(key), "e%d", i);
+    if (!md_mem_stamps[stamp_chain("ann", key)])
+      break;
+  }
+  n = md_mem_stamps_n;
+  assert_int_equal(metadata_memory_stamp_take("ann", key, &old), 1);
+  assert_int_equal(md_mem_stamps_n, n + 1);
+}
+
+/** No store (M8 fix round): a taken row's stamp is seen, as a merge sees
+ * it, so a write made here after it stamps later. */
+static void with_no_store_a_row_s_stamp_is_seen(void **state)
+{
+  (void)state;
+  row_from_peer("*", "pic.png");
+  assert_int_equal(stamps_seen, 1);
+  row_from_peer("D", NULL);
+  assert_int_equal(stamps_seen, 2);
+}
+
+/** No store (M8 fix round): the receive ceiling counts the account's keys
+ * in memory.  A new key past it is not applied (opers told), but still
+ * relayed; one held already is an update, and is. */
+static void with_no_store_the_ceiling_counts_memory(void **state)
+{
+  (void)state;
+  key_counts = 1;
+  memory_keys = 100;
+  row_from_peer("*", "pic.png");
+  assert_int_equal(applied, 0);
+  assert_int_equal(limit_notices, 1);
+  assert_int_equal(emitted, 1);
+
+  memory_held = 1;
+  row_from_peer("*", "pic.png");
+  assert_int_equal(applied, 1);
+  assert_int_equal(emitted, 1);
+
+  memory_held = 0;
+  memory_keys = 99;
+  row_from_peer("*", "pic.png");
+  assert_int_equal(applied, 1);
+}
+
+/** With a store the merge decides, as before. */
+static void with_a_store_the_merge_decides(void **state)
+{
+  (void)state;
+  store_up = 1;
+  merge_answer = 0;                               /* ours is newer */
+  row_from_peer("*", "pic.png");
+  assert_int_equal(merges, 1);
+  assert_int_equal(applied + emitted, 0);
+
+  merge_answer = 1;                               /* taken */
+  row_from_peer("*", "pic.png");
+  assert_int_equal(applied, 1);
+  assert_int_equal(emitted, 1);
+
+  merge_answer = -1;                              /* a store error */
+  row_from_peer("*", "pic.png");
+  assert_int_equal(applied + emitted, 0);
+}
+
+int main(void)
+{
+  const struct CMUnitTest tests[] = {
+    cmocka_unit_test_setup(with_no_store_a_row_is_applied_and_relayed, setup),
+    cmocka_unit_test_setup(with_no_store_a_delete_keeps_its_visibility, setup),
+    cmocka_unit_test_setup(with_no_store_a_row_s_stamp_is_seen, setup),
+    cmocka_unit_test_setup(with_no_store_an_older_row_is_dropped, setup),
+    cmocka_unit_test_setup(with_no_store_a_full_table_replaces_a_chain_s_oldest, setup),
+    cmocka_unit_test_setup(with_no_store_the_ceiling_counts_memory, setup),
+    cmocka_unit_test_setup(with_a_store_the_merge_decides, setup),
+  };
+  return cmocka_run_group_tests(tests, NULL, NULL);
+}
