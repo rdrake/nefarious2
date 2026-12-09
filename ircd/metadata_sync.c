@@ -772,9 +772,70 @@ static int mdsync_pullback_due(struct Client *link, const char *account)
   return 1;
 }
 
-void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
-                        char *accounts[], int n)
+/** A resumed answer's walk (M1): rows in store-key order after the
+ * resume key, up to MDSYNC_MAX_ROWS sent and MDSYNC_MAX_VISIT visited. */
+struct mdsync_resume_walk {
+  struct Client *link;
+  const char *account;
+  int sent;
+  int visited;
+  int cut;         /**< a row remains past the caps */
+  char last[MDSYNC_RESUME_KEYLEN]; /**< the last key sent: where the next
+                                     *   ask resumes */
+};
+
+static int mdsync_resume_cb(const char *key, const struct md_version *v,
+                            void *arg)
 {
+  struct mdsync_resume_walk *w = (struct mdsync_resume_walk *)arg;
+
+  if (w->sent >= MDSYNC_MAX_ROWS || w->visited >= MDSYNC_MAX_VISIT) {
+    w->cut = 1;
+    return 1;
+  }
+  w->visited++;
+  if (!md_key_replicable(key))
+    return 0;
+  metadata_emit_versioned(&me, w->link, NULL, w->account, key, v);
+  w->sent++;
+  /* The cursor is a key sent, never one skipped: the requester takes
+   * back only a key it could have stored (M1 fix round). */
+  ircd_strncpy(w->last, key, sizeof(w->last));
+  return 0;
+}
+
+/** Answer a resumed ask (M1); see mdsync_answer_pull(). */
+static void mdsync_answer_resume(struct Client *link, unsigned long seq,
+                                 const char *account, const char *resume)
+{
+  struct mdsync_resume_walk w;
+
+  memset(&w, 0, sizeof(w));
+  w.link = link;
+  w.account = account;
+  metadata_account_foreach_version_after(account, resume, mdsync_resume_cb,
+                                         &w);
+  /* A page that sent nothing (a whole visit cap of keys not replicated)
+   * names no cursor: asked again from the same key it would not move,
+   * so the rest is left to the next pull. */
+  if (w.cut && !w.sent)
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "metadata sync: resumed pull of %s from %C passed %d keys "
+              "with none to send - the rest is not paged", account, link,
+              w.visited);
+  if (w.cut && w.sent)
+    sendcmdto_one(&me, CMD_METADATA, link, ". %lu %s +%s", seq, account,
+                  w.last);
+  else
+    sendcmdto_one(&me, CMD_METADATA, link, ". %lu", seq);
+}
+
+void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
+                        char *accounts[], int n, const char *resume)
+{
+  /* The accounts whose rows were cut (M1): 16 names of up to
+   * ACCOUNTLEN, comma-separated. */
+  char cut[16 * (ACCOUNTLEN + 1) + 1];
   int i;
 
   if (!link || !accounts || n <= 0)
@@ -788,6 +849,13 @@ void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
   if (!IsIRCv3Aware(link))
     return;
 
+  if (resume) {
+    if (n == 1)
+      mdsync_answer_resume(link, seq, accounts[0], resume);
+    return;
+  }
+
+  cut[0] = '\0';
   for (i = 0; i < n; i++) {
     /* Heap-allocated: ~153KB (MDSYNC_MAX_ROWS * sizeof(struct
      * mdsync_row_candidate), plus the parallel stamps[] array) is
@@ -823,6 +891,12 @@ void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
         ev.vlen = rc->vlen;
         metadata_emit_versioned(&me, link, NULL, accounts[i], rc->key, &ev);
       }
+      if ((rows->capped || rows->visit_capped)
+          && strlen(cut) + strlen(accounts[i]) + 2 <= sizeof(cut)) {
+        if (cut[0])
+          strcat(cut, ",");
+        strcat(cut, accounts[i]);
+      }
       MyFree(rows);
     }
 
@@ -854,7 +928,10 @@ void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
     }
   }
 
-  sendcmdto_one(&me, CMD_METADATA, link, ". %lu", seq);
+  if (cut[0])
+    sendcmdto_one(&me, CMD_METADATA, link, ". %lu %s", seq, cut);
+  else
+    sendcmdto_one(&me, CMD_METADATA, link, ". %lu", seq);
 
   /* Review b4: the CLEAR floor converts only stale rows that reach this
    * server, and pulls flow one way -- a peer pulling an account we
@@ -891,6 +968,7 @@ void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
 struct mdsync_pull_record {
   char   account[ACCOUNTLEN + 1];
   char   scope;
+  unsigned char fresh;  /**< M1: the attach pull found no row of it here */
   time_t at;
 };
 
@@ -994,7 +1072,34 @@ void mdsync_note_pulled(const char *account, char scope)
   if (!r->account[0])
     ircd_strncpy(r->account, key, sizeof(r->account));
   r->scope = scope;
+  r->fresh = 0;
   r->at = CurrentTime;
+}
+
+/** M1: note that the attach pull of @a account just noted
+ * (mdsync_note_pulled()) found no row of it here. */
+static void mdsync_note_fresh(const char *account)
+{
+  char key[ACCOUNTLEN + 1];
+  struct mdsync_pull_record *r;
+
+  mdsync_pull_key(key, account);
+  if ((r = mdsync_pull_find(key)))
+    r->fresh = 1;
+}
+
+/** M1: whether @a account's attach pull, within MDSYNC_PULL_INTERVAL,
+ * found no row of it here: its cut answer is paged.  Judged when the pull
+ * went out, not when its answer is cut: by then the answer's own rows are
+ * stored. */
+static int mdsync_pulled_fresh(const char *account)
+{
+  char key[ACCOUNTLEN + 1];
+  struct mdsync_pull_record *r;
+
+  mdsync_pull_key(key, account);
+  r = mdsync_pull_find(key);
+  return r && r->fresh && (CurrentTime - r->at) < MDSYNC_PULL_INTERVAL;
 }
 
 /** Whether @a account was already pulled, within MDSYNC_PULL_INTERVAL,
@@ -1060,7 +1165,7 @@ void mdsync_on_attach(struct Client *cptr, const char *account)
 {
   char scope;
   struct DLink *lp;
-  int sent = 0;
+  int sent = 0, fresh;
 
   if (!cptr || !account || !account[0])
     return;
@@ -1079,6 +1184,7 @@ void mdsync_on_attach(struct Client *cptr, const char *account)
 
   if (mdsync_pull_recent(account, scope))
     return;
+  fresh = metadata_account_count_keys(account, 1) == 0;
 
   /* Noted only once something actually went out below -- an attach with
    * no eligible link (split off, or every link mid-burst) accomplishes
@@ -1098,8 +1204,11 @@ void mdsync_on_attach(struct Client *cptr, const char *account)
     sent = 1;
   }
 
-  if (sent)
+  if (sent) {
     mdsync_note_pulled(account, scope);
+    if (fresh)
+      mdsync_note_fresh(account);
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1165,6 +1274,20 @@ static void mdsync_eob_send_next(struct Client *link, struct MdSyncLink *st)
   char scope;
   int n = 0;
   unsigned int i;
+
+  /* M1: the last answer's cut accounts, one at a time, first. */
+  if (st->eob_resume_count) {
+    unsigned int r = --st->eob_resume_count;
+
+    st->eob_seq_next++;
+    if (st->eob_seq_next == 0)
+      st->eob_seq_next = 1;
+    st->eob_outstanding_seq = st->eob_seq_next;
+    sendcmdto_one(&me, CMD_METADATA, link, "? %lu R %s +%s",
+                  st->eob_outstanding_seq, st->eob_resume[r].account,
+                  st->eob_resume[r].key);
+    return;
+  }
 
   if (st->eob_queue_next >= st->eob_queue_count) {
     /* Reached only once a real sweep's queue (always built with at
@@ -1365,4 +1488,71 @@ void mdsync_on_pull_end(struct Client *link, unsigned long seq)
 
   st->eob_outstanding_seq = 0;
   mdsync_eob_send_next(link, st);
+}
+
+/* ------------------------------------------------------------------ */
+/* M1: a cut answer is resumed                                         */
+/* ------------------------------------------------------------------ */
+
+void mdsync_on_pull_cut(struct Client *link, unsigned long seq,
+                        char *accounts, const char *resume)
+{
+  char *pv[5];
+  char *names[16];
+  unsigned long ignored;
+  char scope;
+  int n, i;
+
+  if (!link || !accounts || !accounts[0] || !IsIRCv3Aware(link))
+    return;
+  if (resume) {
+    size_t len = strlen(resume);
+
+    if (len >= MDSYNC_RESUME_KEYLEN)
+      return;
+    for (i = 0; i < (int)len; i++)
+      if ((unsigned char)resume[i] < 0x21 || (unsigned char)resume[i] > 0x7e)
+        return;
+  }
+  /* The list is a pull request's (md_pull_parse()). */
+  pv[0] = pv[1] = NULL;
+  pv[2] = "0";
+  pv[3] = "R";
+  pv[4] = accounts;
+  n = md_pull_parse(5, pv, &ignored, &scope, names, 16);
+  if (n < 0 || (resume && n != 1))
+    return;
+
+  /* The end-of-burst sweep (seq != 0), after a split, pages every cut
+   * account, but only for the answer it waits on, and through its own
+   * queue (mdsync_eob_send_next(), when mdsync_on_pull_end() releases
+   * it): one request in flight, cut or not. */
+  if (seq) {
+    struct Server *serv = cli_serv(link);
+    struct MdSyncLink *st = serv ? serv->mdsync : NULL;
+
+    if (!st || seq != st->eob_outstanding_seq)
+      return;
+    for (i = n - 1; i >= 0 && st->eob_resume_count < 16; i--) {
+      unsigned int r = st->eob_resume_count++;
+
+      ircd_strncpy(st->eob_resume[r].account, names[i],
+                   sizeof(st->eob_resume[r].account));
+      ircd_strncpy(st->eob_resume[r].key, resume ? resume : "",
+                   sizeof(st->eob_resume[r].key));
+    }
+    return;
+  }
+
+  for (i = 0; i < n; i++) {
+    /* An attach pull (seq 0) is cut for every account with more rows
+     * than one answer holds, whether or not this server misses any; it
+     * pages only an account it held no row of when it asked
+     * (mdsync_pulled_fresh()), as a server that joins fresh holds none.
+     * A page cut again goes on. */
+    if (!resume && !mdsync_pulled_fresh(names[i]))
+      continue;
+    sendcmdto_one(&me, CMD_METADATA, link, "? 0 R %s +%s", names[i],
+                  resume ? resume : "");
+  }
 }
