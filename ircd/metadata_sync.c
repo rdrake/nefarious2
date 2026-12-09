@@ -1085,7 +1085,11 @@ void mdsync_on_attach(struct Client *cptr, const char *account)
   if (!metadata_lmdb_is_available())
     return;
 
-  scope = MyConnect(cptr) ? 'A' : 'R';
+  /* Rows and read markers ('A'), for a remote attach too (M2): a server
+   * with no client of the account still stores its markers and relays
+   * them, and in a chain it is the only way a split-era marker on the far
+   * side reaches the account's own server. */
+  scope = 'A';
 
   /* A remote client still mid-burst from our point of view: its own
    * server has not finished telling us about it yet, so a pull now
@@ -1119,11 +1123,9 @@ void mdsync_on_attach(struct Client *cptr, const char *account)
 /* ------------------------------------------------------------------ */
 
 /** Transient dedup table used only while building one link's EOB
- * re-pull queue (mdsync_link_eob): maps a casefolded account name to
- * the scope ('A' or 'R') it will be queued at, so a LATER local match
- * can upgrade an earlier remote-only entry from 'R' to 'A' via a
- * direct lookup instead of a linear search over everything already
- * appended.  Sized and probed the same way as mdsync_pull_table above
+ * re-pull queue (mdsync_link_eob): the casefolded account names already
+ * queued, found by a direct lookup instead of a linear search over
+ * everything already appended.  Sized and probed the same way as mdsync_pull_table above
  * (same mdsync_pull_hash); on the same impossibly-unlikely "every slot
  * full of other accounts" overflow, the account being inserted is
  * simply skipped (logged at L_WARNING) rather than clearing a table
@@ -1132,7 +1134,6 @@ void mdsync_on_attach(struct Client *cptr, const char *account)
 
 struct mdsync_eob_dedup {
   char account[ACCOUNTLEN + 1];
-  char scope;
   unsigned char used;
 };
 
@@ -1214,7 +1215,7 @@ void mdsync_link_eob(struct Client *link)
   struct MdSyncLink *st;
   struct mdsync_eob_dedup *dedup;
   struct Client *acptr;
-  unsigned int a_count, r_count, total, idx;
+  unsigned int total, idx;
   int i;
 
   if (!link || !IsIRCv3Aware(link))
@@ -1235,7 +1236,6 @@ void mdsync_link_eob(struct Client *link)
   for (acptr = GlobalClientList; acptr; acptr = cli_next(acptr)) {
     char key[ACCOUNTLEN + 1];
     struct mdsync_eob_dedup *slot;
-    char scope;
     const char *account;
 
     if (!IsUser(acptr) || !IsAccount(acptr))
@@ -1245,11 +1245,6 @@ void mdsync_link_eob(struct Client *link)
       continue;
 
     mdsync_pull_key(key, account);
-    /* A held ghost is still MyConnect (bouncer hold/revive keeps the
-     * local Client around) -- counts as local here exactly as
-     * mdsync_on_attach's own scope rule does. */
-    scope = MyConnect(acptr) ? 'A' : 'R';
-
     slot = mdsync_eob_dedup_slot(dedup, key);
     if (!slot) {
       log_write(LS_SYSTEM, L_WARNING, 0,
@@ -1261,26 +1256,13 @@ void mdsync_link_eob(struct Client *link)
     if (!slot->used) {
       slot->used = 1;
       ircd_strncpy(slot->account, key, sizeof(slot->account));
-      slot->scope = scope;
-    } else if (scope == 'A' && slot->scope == 'R') {
-      /* A local client of this account exists too -- 'A' always wins
-       * over an earlier 'R' seen from some other client of the same
-       * account, independent of which one this walk reached first. */
-      slot->scope = 'A';
     }
   }
 
-  a_count = 0;
-  r_count = 0;
-  for (idx = 0; idx < MDSYNC_EOB_DEDUP_SIZE; idx++) {
-    if (!dedup[idx].used)
-      continue;
-    if (dedup[idx].scope == 'A')
-      a_count++;
-    else
-      r_count++;
-  }
-  total = a_count + r_count;
+  total = 0;
+  for (idx = 0; idx < MDSYNC_EOB_DEDUP_SIZE; idx++)
+    if (dedup[idx].used)
+      total++;
 
   if (total == 0) {
     MyFree(dedup);
@@ -1306,23 +1288,14 @@ void mdsync_link_eob(struct Client *link)
     return;
   }
 
-  /* 'A' entries first, then 'R' (W4 plan Task 10 rule) -- two passes
-   * over the dedup table rather than one, since open addressing gives
-   * no insertion order to rely on. */
+  /* Every account at scope 'A', rows and read markers, whether or not
+   * a client of it is here (M2; mdsync_on_attach says why). */
   idx = 0;
   for (i = 0; i < (int)MDSYNC_EOB_DEDUP_SIZE; i++) {
-    if (dedup[i].used && dedup[i].scope == 'A') {
+    if (dedup[i].used) {
       ircd_strncpy(st->eob_queue[idx].account, dedup[i].account,
                   sizeof(st->eob_queue[idx].account));
       st->eob_queue[idx].scope = 'A';
-      idx++;
-    }
-  }
-  for (i = 0; i < (int)MDSYNC_EOB_DEDUP_SIZE; i++) {
-    if (dedup[i].used && dedup[i].scope == 'R') {
-      ircd_strncpy(st->eob_queue[idx].account, dedup[i].account,
-                  sizeof(st->eob_queue[idx].account));
-      st->eob_queue[idx].scope = 'R';
       idx++;
     }
   }

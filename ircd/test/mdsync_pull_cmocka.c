@@ -238,6 +238,23 @@ static void a_pull_back_shares_the_window(void **state)
   assert_int_equal(mdsync_pullback_due(&b.cli, "ann"), 1);
 }
 
+/** M2: a remote attach asks for rows and read markers too ('A'): this
+ * server stores and relays the markers, and in a chain that is how a
+ * split-era marker on the far side reaches the account's own server. */
+static void a_remote_attach_asks_for_markers_too(void **state)
+{
+  static struct Client remote;
+  (void)state;
+  link_up(&b);
+  link_up(&c);
+  memset(&remote, 0, sizeof(remote));
+  cli_connect(&remote) = &c.con;               /* a user behind C */
+  n_sent = 0;
+  mdsync_on_attach(&remote, "Ann");
+  assert_int_equal(pulls_to(&b), 1);            /* "? 0 A Ann" */
+  assert_int_equal(pulls_to(&c), 1);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -246,6 +263,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_link_that_came_back_is_asked_again, setup, teardown),
     cmocka_unit_test_setup_teardown(past_the_window_every_link_is_asked, setup, teardown),
     cmocka_unit_test_setup_teardown(a_pull_back_shares_the_window, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_remote_attach_asks_for_markers_too, setup, teardown),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }
