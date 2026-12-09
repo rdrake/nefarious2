@@ -89,6 +89,66 @@ static void test_stamp_ahead_boundary(void **state)
   assert_int_equal(1, md_stamp_ahead(&past_limit, now, 60000));
 }
 
+/* A bound of 0 is unbounded, as the HLC reads it: no stamp is ahead. */
+static void test_stamp_ahead_unbounded(void **state)
+{
+  struct md_stamp far = { 1000000 + 86400000ULL, 0, 0 };
+
+  (void)state;
+  assert_int_equal(0, md_stamp_ahead(&far, 1000000, 0));
+}
+
+/* M5: a peer's row is judged against our wall clock with twice the bound.
+ * The writer adopted a peer 50 s fast and our wall clock runs 15 s behind
+ * its: 65 s ahead of our wall clock is taken, up to 120 s; past that it is
+ * dropped. */
+static void test_row_from_future(void **state)
+{
+  uint64_t wall = 1000000000;
+  struct md_stamp skewed = { wall + 65000, 0, 0 };
+  struct md_stamp edge = { wall + 120000, 0, 0 };
+  struct md_stamp past = { wall + 120001, 0, 0 };
+
+  (void)state;
+  assert_int_equal(1, md_stamp_ahead(&skewed, wall, 60000));   /* before */
+  assert_int_equal(0, md_row_from_future(&skewed, wall, 60000));
+  assert_int_equal(0, md_row_from_future(&edge, wall, 60000));
+  assert_int_equal(1, md_row_from_future(&past, wall, 60000));
+  /* unbounded */
+  assert_int_equal(0, md_row_from_future(&past, wall, 0));
+}
+
+/* M5: a local write is stamped past the row it replaces, keeping its own
+ * node; a stamp already later is left alone. */
+static void test_stamp_beat(void **state)
+{
+  struct md_stamp now = { 1000, 3, 7 };
+  struct md_stamp ahead = { 90000, 2, 9 };
+  struct md_stamp full = { 90000, UINT16_MAX, 9 };
+  struct md_stamp tie = { 1000, 3, 9 };
+  struct md_stamp older = { 999, 50, 9 };
+  struct md_stamp st;
+
+  (void)state;
+  st = now; md_stamp_beat(&st, &ahead);
+  assert_true(st.ms == 90000 && st.logical == 3 && st.node == 7);
+  assert_true(md_stamp_cmp(&st, &ahead) > 0);
+  st = now; md_stamp_beat(&st, &full);
+  assert_true(st.ms == 90001 && st.logical == 0 && st.node == 7);
+  st = now; md_stamp_beat(&st, &tie);           /* same time, higher node */
+  assert_true(md_stamp_cmp(&st, &tie) > 0);
+  st = now; md_stamp_beat(&st, &older);
+  assert_true(st.ms == 1000 && st.logical == 3 && st.node == 7);
+  st = now; md_stamp_beat(&st, NULL);
+  assert_true(st.ms == 1000 && st.logical == 3);
+  {
+    struct md_stamp last = { UINT64_MAX, UINT16_MAX, 9 };
+
+    st = now; md_stamp_beat(&st, &last);         /* no wrap to 0 */
+    assert_true(st.ms == 1000 && st.logical == 3);
+  }
+}
+
 static void test_take_when_absent(void **state)
 {
   struct md_version live = { { 5, 0, 0 }, 0, 0, "v", 1 };
@@ -1304,6 +1364,9 @@ int main(void)
     cmocka_unit_test(test_stamp_parse_ms_overflow_rejected),
     cmocka_unit_test(test_stamp_cmp_order),
     cmocka_unit_test(test_stamp_ahead_boundary),
+    cmocka_unit_test(test_stamp_ahead_unbounded),
+    cmocka_unit_test(test_row_from_future),
+    cmocka_unit_test(test_stamp_beat),
     cmocka_unit_test(test_take_when_absent),
     cmocka_unit_test(test_newer_wins_older_loses),
     cmocka_unit_test(test_later_delete_beats_set),

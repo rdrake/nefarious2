@@ -1534,7 +1534,8 @@ static int metadata_cmd_clear(struct Client *sptr, int parc, char *parv[])
    * `metadata` batch with one RPL_KEYNOTSET per cleared key (#605). */
   {
     struct MetadataEntry *entry;
-    struct md_stamp st = metadata_stamp_now();
+    struct md_stamp floor = metadata_stamp_now();
+    struct md_stamp st = floor;   /* beaten per key below; the floor not */
     struct clear_key { char key[METADATA_KEY_LEN]; int vis; } *keys;
     int n = 0, i;
 
@@ -1556,6 +1557,7 @@ static int metadata_cmd_clear(struct Client *sptr, int parc, char *parv[])
           continue;
         ircd_strncpy(keys[n].key, entry->key, sizeof(keys[n].key));
         keys[n].vis = entry->visibility;
+        md_stamp_beat(&st, &entry->st);   /* each delete wins (M5) */
         n++;
       }
 
@@ -1579,7 +1581,7 @@ static int metadata_cmd_clear(struct Client *sptr, int parc, char *parv[])
                                       keys[i].key, &t);
     }
     if (whole)
-      metadata_channel_floor_raise(target_channel, &st);
+      metadata_channel_floor_raise(target_channel, &floor);
     if (keys)
       MyFree(keys);
   }
@@ -3052,6 +3054,7 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
   const char *flags_tok;
   const char *piece;
   struct md_stamp st;
+  uint64_t wall;
   int vis = METADATA_VIS_PUBLIC;
   int tombstone = 0;
   int more = 0;
@@ -3122,11 +3125,12 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
     return 0;   /* PENDING (wait for more pieces) or ERROR: nothing to merge */
 
   /* Checked once, on the whole row, against one reading of the clock. */
-  if (md_stamp_ahead(&st, hlc_wall_clock_ms(), hlc_max_forward_ms())) {
+  if (md_row_from_future(&st, (wall = hlc_wall_clock_ms()),
+                         hlc_max_forward_ms())) {
     log_write(LS_SYSTEM, L_WARNING, 0,
-              "ms_metadata: stamped row for %s/%s from %C reads too far "
+              "ms_metadata: stamped row for %s/%s from %C reads %llu ms "
               "ahead of our clock — dropped, not relayed",
-              account_name, wire_key, sptr);
+              account_name, wire_key, sptr, (unsigned long long)(st.ms - wall));
     return 0;
   }
 
@@ -3247,6 +3251,7 @@ static int ms_metadata_channel_stamped(struct Client *cptr, struct Client *sptr,
   const char *chname = target + 1;
   const char *stamp_text, *wire_key, *flags_tok, *piece;
   struct md_stamp st;
+  uint64_t wall;
   int vis = METADATA_VIS_PUBLIC;
   int tombstone = 0;
   int more = 0;
@@ -3287,11 +3292,12 @@ static int ms_metadata_channel_stamped(struct Client *cptr, struct Client *sptr,
       != MD_CHUNK_DONE)
     return 0;
 
-  if (md_stamp_ahead(&st, hlc_wall_clock_ms(), hlc_max_forward_ms())) {
+  if (md_row_from_future(&st, (wall = hlc_wall_clock_ms()),
+                         hlc_max_forward_ms())) {
     log_write(LS_SYSTEM, L_WARNING, 0,
-              "ms_metadata: stamped row for %s/%s from %C reads too far "
+              "ms_metadata: stamped row for %s/%s from %C reads %llu ms "
               "ahead of our clock — dropped, not relayed",
-              chname, wire_key, sptr);
+              chname, wire_key, sptr, (unsigned long long)(st.ms - wall));
     return 0;
   }
 
@@ -3471,7 +3477,7 @@ int ms_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
        * write itself is a no-op (metadata_write_versioned's own guard)
        * when storage isn't available. */
       if (metadata_lmdb_is_available()) {
-        st = metadata_stamp_now();
+        st = metadata_account_stamp_next(account_name, key);
         rc = metadata_account_put_versioned(account_name, key, value, visibility, &st);
         (void)rc;
       }

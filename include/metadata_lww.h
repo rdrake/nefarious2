@@ -80,8 +80,28 @@ extern int md_stamp_format(char *buf, size_t len, const struct md_stamp *s);
  */
 extern int md_stamp_cmp(const struct md_stamp *a, const struct md_stamp *b);
 
+/** Is a peer's stamped row too far ahead to take (M5)?  Judged against
+ * this server's wall clock @a wall_ms with twice the bound
+ * @a max_forward_ms (0: unbounded): the writer's HLC may sit the bound
+ * ahead of its own wall clock, and its wall clock up to the bound ahead
+ * of ours.  A row past that is a clock gone wrong.  A row taken here may
+ * be ahead of what our HLC adopts (wall + bound); a local write to it is
+ * stamped past it (md_stamp_beat()), so it still wins.  @a max_forward_ms
+ * is hlc_max_forward_ms(), an int feature, so doubling it cannot wrap.
+ * @return 1 to drop it, 0 to take it. */
+extern int md_row_from_future(const struct md_stamp *s, uint64_t wall_ms,
+                              uint64_t max_forward_ms);
+
+/** Move a local write's stamp @a st past @a prev, the stamp of the row it
+ * replaces, when it is not already later: @a prev's time with the next
+ * logical count, keeping @a st's node.  A row taken from a peer whose
+ * clock runs ahead of ours stays ahead of our HLC; a write here, made
+ * after it, must still win.  @a prev NULL, or the last stamp there is:
+ * left as it is. */
+extern void md_stamp_beat(struct md_stamp *st, const struct md_stamp *prev);
+
 /** Whether @a s claims to be more than @a max_forward_ms ahead of
- * @a now_ms. Compares by subtraction (never by adding @a max_forward_ms
+ * @a now_ms (0: no bound, never ahead). Compares by subtraction (never by adding @a max_forward_ms
  * to @a s, which could overflow); a stamp at or behind @a now_ms is
  * never "ahead". @a max_forward_ms is the already-normalised allowed
  * clock-skew forward slack -- computing or clamping that normalised
@@ -167,11 +187,13 @@ extern int md_floor_in_force(const struct md_stamp *floor, uint64_t now_s,
 
 /** How much older than the floor a row must be before the floor converts
  * it (review c1): the clock skew the tree accepts between servers.  A
- * stamp more than FEAT_HLC_MAX_FORWARD_MS (default 60000) ahead of a
- * receiver's clock is refused (md_stamp_ahead(), ms_metadata_stamped()),
- * so servers that exchange rows run within that of each other; a server
- * whose clock lags by up to that much, and has seen no newer stamp, can
- * stamp a write made just AFTER the CLEAR below the CLEAR's stamp.  Rows
+ * server's HLC adopts a peer's time no more than FEAT_HLC_MAX_FORWARD_MS
+ * (default 60000) past its own clock, and a CLEAR raises its floor from
+ * the HLC, never from a row it replaces (a row is taken up to twice that
+ * ahead, md_row_from_future(); a local write is stamped past it, the
+ * floor is not); so a server whose clock lags the CLEAR's by up to that
+ * much, and has seen no newer stamp, can stamp a write made just AFTER
+ * the CLEAR below the CLEAR's stamp.  Rows
  * from a split -- what the floor is for -- are far older.  What it gives
  * up: a key this server never held, written on another server within
  * this margin BEFORE the CLEAR, survives the CLEAR (a key this server
