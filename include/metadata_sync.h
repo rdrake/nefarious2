@@ -158,6 +158,18 @@ extern void metadata_emit_channel_versioned(struct Client *src,
 extern int metadata_account_write(struct Client *src, const char *account,
                                   const char *key, const char *value, int vis);
 
+/** Fold a peer's row stamp @a st, once the row is taken, into this
+ * server's HLC (as metadata_account_merge does), so a write made here
+ * after it gets a later stamp. */
+extern void metadata_stamp_seen(const struct md_stamp *st);
+
+/** With no store, the account's keys as memory holds them: the most
+ * counted keys (metadata_count_client) any client of @a account here
+ * holds, and in *@a held whether any holds @a key.  The storeless receive
+ * ceiling (M8). */
+extern int metadata_account_memory_keys(const char *account, const char *key,
+                                        int *held);
+
 /** The entry of @a key that a delete for @a account would remove: the
  * stored row when there is a store, else the memory of a client of the
  * account here.  A delete line carries no visibility of its own: it is

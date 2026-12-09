@@ -224,6 +224,28 @@ void metadata_emit_channel_versioned(struct Client *src, struct Client *one,
   md_emit_versioned(src, one, butone, '%', chname, key, v);
 }
 
+int metadata_account_memory_keys(const char *account, const char *key,
+                                 int *held)
+{
+  struct Client *cptr;
+  int most = 0, n;
+
+  *held = 0;
+  if (!account || !account[0])
+    return 0;
+  for (cptr = GlobalClientList; cptr; cptr = cli_next(cptr)) {
+    if (!IsUser(cptr) || !cli_user(cptr) || !cli_user(cptr)->account[0]
+        || ircd_strcmp(cli_user(cptr)->account, account) != 0)
+      continue;
+    if (key && metadata_get_client(cptr, key))
+      *held = 1;
+    n = metadata_count_client(cptr);
+    if (n > most)
+      most = n;
+  }
+  return most;
+}
+
 int metadata_account_live_vis(const char *account, const char *key, int *vis)
 {
   struct Client *cptr;

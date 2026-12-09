@@ -910,6 +910,15 @@ static int metadata_check_received(struct Client *target_client,
     if (!metadata_get_client(target_client, key)
         && metadata_count_client(target_client) >= ceiling)
       return METADATA_CEILING_KEYS;
+  } else if (account_name && !metadata_lmdb_is_available()) {
+    /* No store (M8 fix round): the account's keys are what memory holds
+     * of it here, and so is the ceiling's count; a key held already is an
+     * update. */
+    int held;
+
+    if (metadata_account_memory_keys(account_name, key, &held) >= ceiling
+        && !held)
+      return METADATA_CEILING_KEYS;
   } else if (account_name) {
     char scratch[METADATA_VALUE_LEN];
 
@@ -3213,7 +3222,26 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
       vis = md_notify_vis(&old, &in, vis);
   }
 
-  merge_rc = metadata_account_merge(account_name, wire_key, &in);
+  /* No store here (M8): nothing to judge the row against, but the
+   * servers behind this one still need it, so it is taken -- applied to
+   * memory and relayed unchanged, as the unstamped form does: a hub whose
+   * store did not open must not cut account metadata off for everything
+   * behind it.  Memory holds no stamp, so two writes that cross can leave
+   * this server's own clients on the losing one until the next write;
+   * stored servers still converge.  The receive ceiling counts memory
+   * (metadata_check_received).  A delete is told as the entry it
+   * removes was visible, and to nobody when this server held none
+   * (metadata_account_live_vis reads memory without a store). */
+  if (!metadata_lmdb_is_available()) {
+    merge_rc = 1;
+    if (tombstone && !metadata_account_live_vis(account_name, wire_key, &vis))
+      merge_rc = 2;
+    /* Its stamp is seen, as a merge sees it (M8 fix round): a write made
+     * here after this row, by a client that saw it, must not get an
+     * earlier stamp from a clock behind the writer's. */
+    metadata_stamp_seen(&in.st);
+  } else
+    merge_rc = metadata_account_merge(account_name, wire_key, &in);
   if (merge_rc != 1 && merge_rc != 2)
     return 0;   /* kept the local version (0), or a store error (-1): no relay */
 
