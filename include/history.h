@@ -783,8 +783,17 @@ typedef void (*history_rdx_cb)(uint64_t time_ms, const char *redact_msgid,
                                const struct rdx_val *v, void *ctx);
 extern int history_redact_index_scan(uint64_t since_ms, int limit,
                                      history_rdx_cb cb, void *ctx, int *truncated);
-extern uint64_t history_redact_watermark_get(void);
-extern int history_redact_watermark_set(uint64_t ms);
+/** Store @a store's REDACT catch-up watermark (epoch ms; H4: one per store,
+ * kept by name in any case, with the time it was set).  0 for a store with
+ * none yet, one that cannot be read, or one set longer ago than the
+ * stale-data limit (set at each catch-up and again as the store leaves, so
+ * that is how long the name has been away: another store may have it now): its next catch-up reads the whole index.  The single
+ * watermark an older build kept for every store is not used: it may have
+ * moved past what this store sent while it was away. */
+extern uint64_t history_redact_watermark_get(const char *store);
+extern int history_redact_watermark_set(const char *store, uint64_t ms);
+/** Restamp @a store's watermark as set now (it is leaving). */
+extern void history_redact_watermark_touch(const char *store);
 
 /** Query context messages (reactions, redacts) for a set of parent msgids.
  * Looks up the reply index to find TAGMSG(+draft/react) and REDACT events

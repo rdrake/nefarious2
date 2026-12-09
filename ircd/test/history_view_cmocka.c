@@ -763,6 +763,66 @@ static void the_storage_peer_mark_is_forgotten_after_the_limit(void **state)
   stale_after = 1209600;
 }
 
+/** H4: the REDACT catch-up watermark is one per store.  One store's
+ * catch-up does not move another's; each is kept across a restart, under
+ * the store's name in any case; a store with none starts from 0 (a full
+ * catch-up), as does one away for longer than the stale-data limit;
+ * and none of them is ever read as a redaction row. */
+static int rdx_rows_seen;
+static void count_rdx_row(uint64_t t, const char *m, const struct rdx_val *v, void *c)
+{
+  (void)t; (void)m; (void)v; (void)c;
+  rdx_rows_seen++;
+}
+
+static void each_store_has_its_own_redact_watermark(void **state)
+{
+  int truncated = 0;
+
+  (void)state;
+  CurrentTime = 1700000000;
+  assert_int_equal(history_redact_watermark_get("b.net"), 0);
+  assert_int_equal(history_redact_watermark_set("B.net", 9000), 0);
+  assert_int_equal(history_redact_watermark_get("b.net"), 9000);
+  assert_int_equal(history_redact_watermark_get("c.net"), 0);      /* not moved */
+  assert_int_equal(history_redact_watermark_set("c.net", 7000), 0);
+
+  history_shutdown();
+  assert_int_equal(history_init(store_dir), 0);
+  assert_int_equal(history_redact_watermark_get("B.NET"), 9000);
+  assert_int_equal(history_redact_watermark_get("c.net"), 7000);
+  assert_int_equal(history_redact_watermark_get("d.net"), 0);
+
+  rdx_rows_seen = 0;
+  assert_int_equal(history_redact_index_scan(0, 0, count_rdx_row, NULL, &truncated), 0);
+  assert_int_equal(rdx_rows_seen, 0);
+
+  /* A name away past the stale-data limit may be another store's now:
+   * its mark is not trusted, and a catch-up that completes sets it anew.
+   * The age runs from when the store left, not from its last catch-up:
+   * c.net, linked all along and leaving just now, keeps its mark; a store
+   * with no mark gets none from leaving. */
+  CurrentTime = 1700000000 + stale_after - 10;
+  history_redact_watermark_touch("C.net");
+  history_redact_watermark_touch("d.net");
+  CurrentTime = 1700000000 + stale_after;
+  assert_int_equal(history_redact_watermark_get("b.net"), 9000);
+  CurrentTime++;
+  assert_int_equal(history_redact_watermark_get("b.net"), 0);
+  assert_int_equal(history_redact_watermark_get("c.net"), 7000);
+  assert_int_equal(history_redact_watermark_get("d.net"), 0);
+  assert_int_equal(history_redact_watermark_set("b.net", 9500), 0);
+  assert_int_equal(history_redact_watermark_get("b.net"), 9500);
+
+  /* One already past the limit is not made fresh by leaving: d.net's mark
+   * aged out, it relinked and left before a catch-up set it anew. */
+  CurrentTime = 1700000000;
+  assert_int_equal(history_redact_watermark_set("d.net", 6000), 0);
+  CurrentTime = 1700000000 + stale_after + 1;
+  history_redact_watermark_touch("d.net");
+  assert_int_equal(history_redact_watermark_get("d.net"), 0);
+}
+
 /* ------------------------------------------------------------------ */
 /* A server MODE re-dates a channel: its rows follow                   */
 /* ------------------------------------------------------------------ */
@@ -922,6 +982,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(the_store_closes_after_the_walks_under_way,
                                     case_setup, case_teardown),
     cmocka_unit_test_setup_teardown(the_storage_peer_mark_is_forgotten_after_the_limit,
+                                    case_setup, case_teardown),
+    cmocka_unit_test_setup_teardown(each_store_has_its_own_redact_watermark,
                                     case_setup, case_teardown),
     cmocka_unit_test_setup_teardown(a_restamp_moves_only_that_incarnations_rows,
                                     case_setup, case_teardown),
