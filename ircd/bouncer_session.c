@@ -9435,6 +9435,10 @@ static int bounce_hold_session(struct Client *cptr,
    * discard. */
   metadata_sub_free(cptr);
   metadata_batch_discard(cptr);
+  /* A catch-up in progress goes with the socket: no leg of it may go on
+   * into a ghost with none (a slot wait's timer would), and a revive
+   * starts its own. */
+  replay_forget(cptr);
 
   /* Close the socket but keep the client structure alive.
    * Note: We do NOT call exit_client() here - that would destroy the client.
