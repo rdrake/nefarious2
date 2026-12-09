@@ -6386,13 +6386,6 @@ static int count_servers(void)
   return count;
 }
 
-/** Count servers that have advertised chathistory storage capability.
- * Only servers that sent CH A S are counted - these actually store history.
- * Optionally filters by retention window and channel advertisements.
- * @param[in] target Target channel/nick for Layer 1 filtering.
- * @param[in] query_time Timestamp for retention filtering (0 = no filter).
- * @return Number of storage-capable servers.
- */
 /** The store at @a si, by its server_ads index, when it is one this server
  * asks: it advertised storage, it is linked, it is not us, and it is not a
  * U-lined server (services).  Else NULL.  Every federated query's loop and
@@ -6411,6 +6404,13 @@ static struct Client *fed_store_at(int si)
   return server;
 }
 
+/** Count servers that have advertised chathistory storage capability.
+ * Only servers that sent CH A S are counted - these actually store history.
+ * Optionally filters by retention window and channel advertisements.
+ * @param[in] target Target channel/nick for Layer 1 filtering.
+ * @param[in] query_time Timestamp for retention filtering (0 = no filter).
+ * @return Number of storage-capable servers.
+ */
 static int count_storage_servers(const char *target, time_t query_time)
 {
   int count = 0;
