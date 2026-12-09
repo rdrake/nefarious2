@@ -797,7 +797,13 @@ void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
      * marker's fixed-width timestamp. */
     struct mdsync_row_select *rows =
       (struct mdsync_row_select *)MyMalloc(sizeof(struct mdsync_row_select));
+    struct md_stamp floor;
     int j;
+
+    /* The CLEAR floor first, outside the row cap (M4): the rows after it
+     * that it converts are converted as they arrive. */
+    if (metadata_account_floor_get(accounts[i], &floor))
+      mdsync_floor_send(link, '=', accounts[i], &floor);
 
     if (rows) {
       rows->link = link;
@@ -1365,4 +1371,130 @@ void mdsync_on_pull_end(struct Client *link, unsigned long seq)
 
   st->eob_outstanding_seq = 0;
   mdsync_eob_send_next(link, st);
+}
+
+/* ------------------------------------------------------------------ */
+/* M4: a CLEAR's floor travels                                         */
+/* ------------------------------------------------------------------ */
+
+/** The floor row: a tombstone of MD_KEY_CLEAR_FLOOR at @a st. */
+static struct md_version mdsync_floor_row(const struct md_stamp *st)
+{
+  struct md_version t;
+
+  memset(&t, 0, sizeof(t));
+  t.st = *st;
+  t.tombstone = 1;
+  return t;
+}
+
+void mdsync_floor_send(struct Client *one, char sigil, const char *target,
+                       const struct md_stamp *st)
+{
+  struct md_version t;
+
+  if (!target || !st || !feature_bool(FEAT_METADATA_SEND_CLEAR_FLOOR))
+    return;
+  t = mdsync_floor_row(st);
+  md_emit_versioned(&me, one, NULL, sigil, target, MD_KEY_CLEAR_FLOOR, &t);
+}
+
+int mdsync_floor_receive(struct Client *cptr, struct Client *sptr,
+                         char sigil, const char *target,
+                         const struct md_stamp *st)
+{
+  struct md_version t;
+  int raised;
+
+  if (!cptr || !sptr || !target || !st)
+    return 0;
+  if (sigil == '=') {
+    raised = metadata_lmdb_is_available()
+             ? metadata_account_floor_raise(target, st) : 1;
+  } else {
+    struct Channel *chptr = FindChannel(target);
+
+    raised = chptr ? metadata_channel_floor_raise(chptr, st) : 1;
+  }
+  if (!raised)
+    return 0;   /* already here, so already relayed */
+  t = mdsync_floor_row(st);
+  md_emit_versioned(sptr, NULL, cptr, sigil, target, MD_KEY_CLEAR_FLOOR, &t);
+  if (raised == 1)
+    mdsync_floor_sweep(sigil, target);
+  return 1;
+}
+
+/** A live clearable key the floor converts, collected before any of them
+ * is converted (a conversion changes what is walked). */
+struct mdsync_sweep_key {
+  struct mdsync_sweep_key *next;
+  int vis;
+  char key[1];   /* allocated to fit */
+};
+
+struct mdsync_sweep_ctx {
+  const char *account;
+  struct Channel *chptr;
+  struct mdsync_sweep_key *keys;
+};
+
+static int mdsync_sweep_cb(const char *key, const struct md_version *v,
+                           void *arg)
+{
+  struct mdsync_sweep_ctx *c = arg;
+  struct mdsync_sweep_key *k;
+  struct md_stamp floor;
+
+  if (c->chptr ? !metadata_channel_floor_converts(c->chptr, key, v, &floor)
+               : !metadata_floor_converts(c->account, key, v, &floor))
+    return 0;
+  k = (struct mdsync_sweep_key *)MyMalloc(sizeof(*k) + strlen(key));
+  if (!k)
+    return 0;
+  strcpy(k->key, key);
+  k->vis = v->vis;
+  k->next = c->keys;
+  c->keys = k;
+  return 0;
+}
+
+void mdsync_floor_sweep(char sigil, const char *target)
+{
+  struct mdsync_sweep_ctx c;
+  struct mdsync_sweep_key *k, *next;
+  struct md_stamp floor;
+
+  memset(&c, 0, sizeof(c));
+  c.account = target;
+  if (sigil == '%') {
+    if (!(c.chptr = FindChannel(target)))
+      return;
+    metadata_channel_foreach_version(c.chptr, mdsync_sweep_cb, &c);
+  } else
+    metadata_account_foreach_version(target, mdsync_sweep_cb, &c);
+
+  for (k = c.keys; k; k = next) {
+    struct md_version t;
+    int rc, old_vis = k->vis;
+
+    next = k->next;
+    if (c.chptr ? metadata_channel_floor_get(c.chptr, &floor)
+                  || metadata_account_floor_get(target, &floor)
+                : metadata_account_floor_get(target, &floor)) {
+      t = mdsync_floor_row(&floor);
+      t.vis = k->vis;
+      if (c.chptr) {
+        rc = metadata_channel_merge(c.chptr, k->key, &t, &old_vis);
+        if (rc == 1)
+          metadata_notify_subscribers(c.chptr->chname, k->key, NULL, old_vis);
+      } else {
+        rc = metadata_account_merge(target, k->key, &t);
+        if (rc == 1 || rc == 2)
+          metadata_account_apply_memory_ex(target, k->key, NULL, k->vis,
+                                           NULL, NULL, rc == 1);
+      }
+    }
+    MyFree(k);
+  }
 }
