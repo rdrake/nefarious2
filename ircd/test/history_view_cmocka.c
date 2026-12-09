@@ -763,6 +763,39 @@ static void the_storage_peer_mark_is_forgotten_after_the_limit(void **state)
   stale_after = 1209600;
 }
 
+/** H4: the REDACT catch-up watermark is one per store.  One store's
+ * catch-up does not move another's; each is kept across a restart, under
+ * the store's name in any case; a store with none starts from 0 (a full
+ * catch-up); and none of them is ever read as a redaction row. */
+static int rdx_rows_seen;
+static void count_rdx_row(uint64_t t, const char *m, const struct rdx_val *v, void *c)
+{
+  (void)t; (void)m; (void)v; (void)c;
+  rdx_rows_seen++;
+}
+
+static void each_store_has_its_own_redact_watermark(void **state)
+{
+  int truncated = 0;
+
+  (void)state;
+  assert_int_equal(history_redact_watermark_get("b.net"), 0);
+  assert_int_equal(history_redact_watermark_set("B.net", 9000), 0);
+  assert_int_equal(history_redact_watermark_get("b.net"), 9000);
+  assert_int_equal(history_redact_watermark_get("c.net"), 0);      /* not moved */
+  assert_int_equal(history_redact_watermark_set("c.net", 7000), 0);
+
+  history_shutdown();
+  assert_int_equal(history_init(store_dir), 0);
+  assert_int_equal(history_redact_watermark_get("B.NET"), 9000);
+  assert_int_equal(history_redact_watermark_get("c.net"), 7000);
+  assert_int_equal(history_redact_watermark_get("d.net"), 0);
+
+  rdx_rows_seen = 0;
+  assert_int_equal(history_redact_index_scan(0, 0, count_rdx_row, NULL, &truncated), 0);
+  assert_int_equal(rdx_rows_seen, 0);
+}
+
 /* ------------------------------------------------------------------ */
 /* A server MODE re-dates a channel: its rows follow                   */
 /* ------------------------------------------------------------------ */
@@ -922,6 +955,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(the_store_closes_after_the_walks_under_way,
                                     case_setup, case_teardown),
     cmocka_unit_test_setup_teardown(the_storage_peer_mark_is_forgotten_after_the_limit,
+                                    case_setup, case_teardown),
+    cmocka_unit_test_setup_teardown(each_store_has_its_own_redact_watermark,
                                     case_setup, case_teardown),
     cmocka_unit_test_setup_teardown(a_restamp_moves_only_that_incarnations_rows,
                                     case_setup, case_teardown),
