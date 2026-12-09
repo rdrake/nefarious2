@@ -3213,6 +3213,18 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
       vis = md_notify_vis(&old, &in, vis);
   }
 
+  /* No store here (M8): nothing to judge the row against, but the
+   * servers behind this one still need it.  Applied to memory and relayed
+   * unchanged, as the unstamped form does -- a hub whose store failed to
+   * open must not cut account metadata off for everything behind it. */
+  if (!metadata_lmdb_is_available()) {
+    metadata_account_apply_memory_ex(account_name, wire_key,
+                                     tombstone ? NULL : chunk->value, vis,
+                                     NULL, NULL, 1);
+    metadata_emit_versioned(sptr, NULL, cptr, account_name, wire_key, &in);
+    return 0;
+  }
+
   merge_rc = metadata_account_merge(account_name, wire_key, &in);
   if (merge_rc != 1 && merge_rc != 2)
     return 0;   /* kept the local version (0), or a store error (-1): no relay */

@@ -317,6 +317,23 @@ static void without_a_store_there_are_none(void **state)
   assert_int_equal(metadata_lmdb_init("unused"), 0);   /* teardown's */
 }
 
+/** No store: a login still drops the keys the client set before it --
+ * they are not the account's (M8). */
+static void without_a_store_a_login_drops_the_keys_set_before_it(void **state)
+{
+  struct Client c;
+  struct MetadataEntry *e = calloc(1, sizeof(*e));
+
+  memset(&c, 0, sizeof(c));
+  strcpy(e->key, "avatar");
+  e->value = strdup("pre-login.png");
+  cli_metadata(&c) = e;
+  metadata_lmdb_shutdown();
+  metadata_load_account(&c, "ann");
+  assert_null(cli_metadata(&c));
+  assert_int_equal(metadata_lmdb_init("unused"), 0);   /* teardown's */
+}
+
 /** A name longer than any key prefix the store builds has none. */
 static void an_overlong_name_has_none(void **state)
 {
@@ -1722,6 +1739,7 @@ int main(void)
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test_setup_teardown(an_account_with_rows_has_rows, setup, teardown),
+    cmocka_unit_test_setup_teardown(without_a_store_a_login_drops_the_keys_set_before_it, setup, teardown),
     cmocka_unit_test_setup_teardown(an_account_without_rows_has_none, setup, teardown),
     cmocka_unit_test_setup_teardown(an_account_with_only_tombstones_has_none, setup, teardown),
     cmocka_unit_test_setup_teardown(a_server_managed_row_counts, setup, teardown),
