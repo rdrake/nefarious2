@@ -101,6 +101,7 @@ void history_free_messages(struct HistoryMessage *list)
 
 static struct FedRequest *req;
 static const char *row_type;    /**< the first lines' type */
+static int same_time;           /**< every store's copy at one time (H5) */
 
 /** A request of ours in flight, as start_fed_query leaves it. */
 static struct FedRequest *request_starts(void)
@@ -146,6 +147,7 @@ static int setup(void **state)
   rows_lost = 0;
   nstored = 0;
   row_type = "0";
+  same_time = 0;
   request_starts();
   return 0;
 }
@@ -192,7 +194,8 @@ static void b_line(struct Client *link, struct Client *store, const char *reqid,
     /* each store's copy at its own millisecond (as a store that re-stamped
      * a row would have it): two copies of the row are kept, each to be
      * checked whole */
-    parv[parc++] = store == &store_x ? "1700000001.000"
+    parv[parc++] = same_time ? "1700000001.000"
+                   : store == &store_x ? "1700000001.000"
                    : store == &store_y ? "1700000001.001" : "1700000001.002";
     parv[parc++] = (char *)row_type;
     parv[parc++] = "ann!a@h";
@@ -347,26 +350,37 @@ static void pieces_cut_at_different_places_stay_apart(void **state)
   assert_int_equal(chunks_held(), 0);
 }
 
-/** The children leg (<reqid>K) keeps its responders apart too: two
- * stores each send their copy of a reaction (a TAGMSG) to a row the
- * request asked the children of, each declared by its CH C. */
-static void the_children_leg_keeps_responders_apart(void **state)
+/** The children leg asks the children of AB-0, and each of @a n stores
+ * declares AB-1 under it (CH C <reqid>K), a TAGMSG. */
+static void k_leg_declared(struct Client **stores, int n)
 {
-  char p[8][600], q[8][600];
-  int n = b64_pieces(long_row, 120, p, 8);
-  int m = b64_pieces(other_row, 120, q, 8);
   int i;
 
   req->k_ids = MyCalloc(1, sizeof(*req->k_ids));
   strcpy(req->k_ids[0], "AB-0");
   req->k_id_count = 1;
-  req->k_pending = 2;
-  for (i = 0; i < 2; i++) {
+  req->k_pending = n;
+  for (i = 0; i < n; i++) {
     strcpy(req->k_decl[i].child, "AB-1");
     strcpy(req->k_decl[i].parent, "AB-0");
+    strcpy(req->k_decl[i].from, cli_yxx(stores[i]));
   }
-  req->k_decl_count = 2;
+  req->k_decl_count = n;
   row_type = "8";                      /* HISTORY_TAGMSG */
+}
+
+/** The children leg (<reqid>K) keeps its responders apart too: two
+ * stores each send their copy of a reaction to a row the request asked
+ * the children of, each declared by its CH C. */
+static void the_children_leg_keeps_responders_apart(void **state)
+{
+  char p[8][600], q[8][600];
+  struct Client *stores[2] = { &store_x, &store_y };
+  int n = b64_pieces(long_row, 120, p, 8);
+  int m = b64_pieces(other_row, 120, q, 8);
+  int i;
+
+  k_leg_declared(stores, 2);
   for (i = 0; i < n || i < m; i++) {
     if (i < n)
       b_line(&hub, &store_x, REQID "K", "AB-1", i == 0, i < n - 1, p[i]);
@@ -378,6 +392,69 @@ static void the_children_leg_keeps_responders_apart(void **state)
   assert_int_equal(copies_reading(req->k_msgs, "AB-1", other_row), 1);
   assert_int_equal(chunks_held(), 0);
   assert_int_equal(rows_lost, 0);
+  assert_int_equal(req->k_decl_count, 0);
+}
+
+/** Two stores send their copy of the same child, at the same time and
+ * under the same parent (H5): it is held and counted once, and each copy
+ * took its own responder's declaration. */
+static void copies_of_a_child_count_once(void **state)
+{
+  char p[8][600];
+  struct Client *stores[2] = { &store_x, &hub };
+  int i;
+
+  (void)b64_pieces("short", 120, p, 8);
+  k_leg_declared(stores, 2);
+  same_time = 1;
+  for (i = 0; i < 2; i++)
+    b_line(&hub, stores[i], REQID "K", "AB-1", 1, 0, p[0]);
+  assert_int_equal(copies(req->k_msgs, "AB-1"), 1);
+  assert_int_equal(req->k_count, 1);
+  assert_int_equal(req->k_decl_count, 0);
+}
+
+/** With FED_CHILDREN_MAX children held, a copy of one of them is still a
+ * copy: dropped uncounted, its tags lent to the held one, not refused by
+ * the cap. */
+static void a_full_children_leg_still_takes_a_copy_s_tags(void **state)
+{
+  char p[8][600];
+  struct Client *stores[2] = { &store_x, &hub };
+  unsigned long dropped;
+
+  (void)b64_pieces("short", 120, p, 8);
+  k_leg_declared(stores, 2);
+  same_time = 1;
+  b_line(&hub, &store_x, REQID "K", "AB-1", 1, 0, p[0]);
+  req->k_count = FED_CHILDREN_MAX;
+  dropped = fed_children_dropped;
+  strcpy(cli_s2s_client_tags(&hub), "+draft/react=y");
+  b_line(&hub, &hub, REQID "K", "AB-1", 1, 0, p[0]);
+  cli_s2s_client_tags(&hub)[0] = '\0';
+  assert_int_equal(copies(req->k_msgs, "AB-1"), 1);
+  assert_string_equal(req->k_msgs->client_tags, "+draft/react=y");
+  assert_int_equal(fed_children_dropped, dropped);
+}
+
+/** A REDACT on the children leg declared under a row the request did not
+ * ask about is dropped, and still hides the row it names: its target is
+ * kept in the side set, as past the cap. */
+static void a_k_redact_dropped_unlisted_keeps_its_target(void **state)
+{
+  char p[8][600];
+  struct Client *stores[1] = { &store_x };
+  unsigned long dropped = fed_children_dropped;
+
+  (void)b64_pieces("AB-5", 120, p, 8);
+  k_leg_declared(stores, 1);
+  strcpy(req->k_decl[0].parent, "AB-9");   /* not one it asked about */
+  row_type = "11";                         /* HISTORY_REDACT */
+  b_line(&hub, &store_x, REQID "K", "AB-1", 1, 0, p[0]);
+  assert_int_equal(copies(req->k_msgs, "AB-1"), 0);
+  assert_int_equal(fed_children_dropped, dropped + 1);
+  assert_int_equal(req->leg.side.n, 1);
+  assert_string_equal(req->leg.side.ids[0], "AB-5");
 }
 
 /** A responder's continuation with no first line of its own is not put
@@ -511,6 +588,64 @@ static void the_request_s_end_takes_its_pieces(void **state)
   assert_int_equal(chunks_held(), 0);
 }
 
+/* ------------------------------------------------------------------ */
+/* Declarations end with their responder's answer (H5 round 2)         */
+/* ------------------------------------------------------------------ */
+
+/** One CH C line from @a store: @a child is declared under @a parent. */
+static void c_line(struct Client *store, const char *reqid, const char *parent,
+                   const char *child)
+{
+  char *parv[] = { cli_name(store), "C", (char *)reqid, (char *)parent,
+                   (char *)child, NULL };
+
+  ms_chathistory(&hub, store, 5, parv);
+}
+
+/** One bare CH E line from @a store for @a reqid. */
+static void e_line(struct Client *store, const char *reqid)
+{
+  char *parv[] = { cli_name(store), "E", (char *)reqid, "0", NULL };
+
+  ms_chathistory(&hub, store, 4, parv);
+}
+
+/** A responder's E ends its answer: what it declared and never sent goes,
+ * on each leg, and another responder's declarations stay. */
+static void a_responder_s_e_drops_what_it_declared(void **state)
+{
+  req->servers_pending = 2;
+  req->k_pending = 1;
+  c_line(&store_x, REQID, "P", "C1");
+  c_line(&store_y, REQID, "P", "C2");
+  c_line(&store_x, REQID "K", "P", "C3");
+  assert_int_equal(req->leg.ndecl, 2);
+  assert_int_equal(req->k_decl_count, 1);
+  e_line(&store_x, REQID);
+  assert_int_equal(req->leg.ndecl, 1);
+  assert_string_equal(req->leg.decl[0].child, "C2");
+  e_line(&store_x, REQID "K");
+  assert_int_equal(req->k_decl_count, 0);
+}
+
+/** A REDACT lost on the page leg, even declared, names no target this
+ * request knows (a page leg's CH C parent is where the row is spliced):
+ * it is noted, and the page fails closed at its close unless another
+ * copy of it came intact (hm_leg_settle_lost). */
+static void a_lost_page_redact_fails_closed(void **state)
+{
+  row_type = "11";                     /* HISTORY_REDACT */
+  c_line(&store_x, REQID, "P", "D1");
+  b_line(&hub, &store_x, REQID, "D1", 1, 0, "!!!!");   /* will not decode */
+  assert_int_equal(rows_lost, 1);
+  assert_false(req->leg.side.lost);
+  assert_int_equal(req->leg.lost_rdx.n, 1);
+  assert_string_equal(req->leg.lost_rdx.ids[0], "D1");
+  assert_int_equal(req->leg.ndecl, 0);
+  hm_leg_settle_lost(&req->leg, NULL, 0);           /* no copy came */
+  assert_true(req->leg.side.lost);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -519,11 +654,16 @@ int main(void)
     cmocka_unit_test_setup_teardown(two_responders_over_two_links_out_of_step, setup, teardown),
     cmocka_unit_test_setup_teardown(pieces_cut_at_different_places_stay_apart, setup, teardown),
     cmocka_unit_test_setup_teardown(the_children_leg_keeps_responders_apart, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_full_children_leg_still_takes_a_copy_s_tags, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_k_redact_dropped_unlisted_keeps_its_target, setup, teardown),
+    cmocka_unit_test_setup_teardown(copies_of_a_child_count_once, setup, teardown),
     cmocka_unit_test_setup_teardown(a_continuation_never_joins_another_store_s_row, setup, teardown),
     cmocka_unit_test_setup_teardown(a_direct_link_s_pieces_stay_its_own, setup, teardown),
     cmocka_unit_test_setup_teardown(the_longest_msgids_are_kept_whole, setup, teardown),
     cmocka_unit_test_setup_teardown(two_forwarders_interleaved_on_one_link, setup, teardown),
     cmocka_unit_test_setup_teardown(the_request_s_end_takes_its_pieces, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_responder_s_e_drops_what_it_declared, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_lost_page_redact_fails_closed, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
@@ -611,9 +751,19 @@ time_t history_live_incarnation(const char *p0) { never("history_live_incarnatio
 time_t stale_limit(void) { never("stale_limit"); }
 uint64_t history_parse_ms(const char *p0) { never("history_parse_ms"); }
 uint64_t history_redact_watermark_get(void) { never("history_redact_watermark_get"); }
-unsigned int base64toint(const char *p0) { never("base64toint"); }
+/* The stores' table indexes (server_ad_index): any distinct numbers. */
+unsigned int base64toint(const char *p0)
+{
+  static const char *const known[] = { "AB", "CD", "EF", "GH", "IJ" };
+  unsigned int i;
+
+  for (i = 0; i < sizeof(known) / sizeof(known[0]); i++)
+    if (!strcmp(p0, known[i]))
+      return i + 1;
+  never("base64toint");
+}
 unsigned int ch_ad_features(const char *p0) { never("ch_ad_features"); }
-unsigned int ch_e_flags(const char *p0) { never("ch_e_flags"); }
+unsigned int ch_e_flags(const char *p0) { return 0; }
 void add_isupport_i(const char *p0, int p1) { never("add_isupport_i"); }
 void del_isupport(const char *p0) { never("del_isupport"); }
 void history_format_ms(char *p0, size_t p1, uint64_t p2) { never("history_format_ms"); }
