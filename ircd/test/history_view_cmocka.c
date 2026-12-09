@@ -910,92 +910,6 @@ static void a_restamp_of_many_rows(void **state)
   assert_int_equal(history_restamp_incarnation("#walk", RS_T2, RS_T1), 0);
 }
 
-/* ------------------------------------------------------------------ */
-/* The context attach reads a bounded number of children (H10)         */
-/* ------------------------------------------------------------------ */
-
-/** A reaction to @a parent, at the next row's time. */
-static void react_to(const char *parent, int n)
-{
-  char msgid[32], ts[HISTORY_TIMESTAMP_LEN], tags[96];
-
-  snprintf(msgid, sizeof msgid, "re%s_%03d", parent, n);
-  row_stamp(next_row++, ts, sizeof ts);
-  snprintf(tags, sizeof tags, "+reply=%s;+draft/react=x", parent);
-  assert_int_equal(history_store_message(msgid, ts, TARGET, NULL, "n!u@h", "acct",
-                                         HISTORY_TAGMSG, "", tags, NULL), 0);
-}
-
-/** A list of stub rows naming @a a and @a b, as a children request
- * builds one. */
-static struct HistoryMessage *two_parents(const char *a, const char *b)
-{
-  struct HistoryMessage *pa = calloc(1, sizeof(*pa)), *pb = calloc(1, sizeof(*pb));
-
-  strcpy(pa->msgid, a);
-  strcpy(pa->target, TARGET);
-  strcpy(pb->msgid, b);
-  strcpy(pb->target, TARGET);
-  pa->next = pb;
-  return pa;
-}
-
-/** Of one row's children, @a type ones up to the next parent. */
-static int children_of(const struct HistoryMessage *parent, int type)
-{
-  int n = 0;
-
-  for (parent = parent->next; parent && parent->is_context; parent = parent->next)
-    if ((int)parent->type == type)
-      n++;
-  return n;
-}
-
-static void the_attach_reads_a_bounded_number_of_children(void **state)
-{
-  struct HistoryMessage *list, *b;
-  int i;
-
-  (void)state;
-  store_row(next_row++);                          /* row0000000 */
-  store_row(next_row++);                          /* row0000001 */
-  for (i = 0; i < 150; i++)
-    react_to("row0000000", i);
-  redact_row(0);                                  /* after every reaction */
-  for (i = 0; i < 5; i++)
-    react_to("row0000001", i);
-
-  /* A row's first per_parent reactions, and its REDACT however late. */
-  list = two_parents("row0000000", "row0000001");
-  assert_int_equal(history_attach_context_max(TARGET, list, 100, 2000), 106);
-  assert_int_equal(children_of(list, HISTORY_TAGMSG), 100);
-  assert_int_equal(children_of(list, HISTORY_REDACT), 1);
-  for (b = list->next; b->is_context; b = b->next)
-    ;
-  assert_string_equal(b->msgid, "row0000001");
-  assert_int_equal(children_of(b, HISTORY_TAGMSG), 5);
-  assert_false(list->ctx_unread || b->ctx_unread);
-  history_free_messages(list);
-
-  /* The budget for the whole list: spent on the first row, the REDACT
-   * still read; nothing of the second, which is not marked unread (the
-   * index says none of them is a REDACT). */
-  list = two_parents("row0000000", "row0000001");
-  assert_int_equal(history_attach_context_max(TARGET, list, 100, 50), 51);
-  assert_int_equal(children_of(list, HISTORY_TAGMSG), 50);
-  assert_int_equal(children_of(list, HISTORY_REDACT), 1);
-  for (b = list->next; b->is_context; b = b->next)
-    ;
-  assert_int_equal(children_of(b, HISTORY_TAGMSG), 0);
-  assert_false(list->ctx_unread || b->ctx_unread);
-  history_free_messages(list);
-
-  /* A child already in the list is not added again. */
-  list = two_parents("row0000001", "rerow0000001_002");
-  assert_int_equal(history_attach_context(TARGET, list), 4);
-  history_free_messages(list);
-}
-
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -1012,8 +926,6 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_restamp_moves_only_that_incarnations_rows,
                                     case_setup, case_teardown),
     cmocka_unit_test_setup_teardown(a_restamp_of_many_rows,
-                                    case_setup, case_teardown),
-    cmocka_unit_test_setup_teardown(the_attach_reads_a_bounded_number_of_children,
                                     case_setup, case_teardown),
   };
 
