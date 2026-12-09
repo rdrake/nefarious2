@@ -34,8 +34,10 @@ struct MdSyncEobEntry {
  * struct, not an opaque buffer, so that addition is a field, not a
  * redesign.
  */
+/** Size of a link's pull-back ring (MdSyncLink.pullback). */
+#define MDSYNC_PULLBACK_RING 64
+
 struct MdSyncLink {
-  unsigned long id;       /**< never reused: the pull table's link key */
   struct md_chunk chunk;  /**< reassembly state for a `+`-continued row */
   /** The channel this link is bursting that lost on TS to ours (its
    * creation time with it, so a later channel at the same address is
@@ -55,7 +57,7 @@ struct MdSyncLink {
 
   /** Task 10: this link's end-of-burst re-pull queue.  Built once by
    * mdsync_link_eob() (every attached account on the whole network,
-   * at scope 'A'), drained in <=16-account
+   * 'A'-scope entries first, then 'R'-scope), drained in <=16-account
    * batches by mdsync_eob_send_next(), one batch in flight at a time.
    * NULL when no sweep is in progress (also its state right after
    * mdsync_link_free() -- the queue dies with the link). */
@@ -69,6 +71,17 @@ struct MdSyncLink {
                                         *   sequence number, 0 = none */
   unsigned int eob_requests_sent;  /**< "MD ?" batches sent so far this
                                       *   sweep, for the completion log line */
+
+  /** Review b4: the accounts this server pulled back from this link after
+   * answering its pull of an account we hold a CLEAR floor for, with when
+   * -- one pull back per account per link per MDSYNC_PULL_INTERVAL, so two
+   * servers that both hold floors stop after one pull each way.  A ring;
+   * the casefolded account name ("" = free). */
+  struct {
+    char account[ACCOUNTLEN + 1];
+    time_t at;
+  } pullback[MDSYNC_PULLBACK_RING];
+  unsigned int pullback_next;      /**< the ring's next slot to reuse */
 };
 
 /** Return this link's chunk-reassembly state, lazily allocating
@@ -249,23 +262,31 @@ extern void mdsync_limit_notice(struct Client *link, const char *target,
  * post-reg REGISTER, S2S ACCOUNT R/M/legacy-AC, the pre-reg LOC reply,
  * SASL reauth, and bouncer ghost restore at startup).
  *
- * A no-op when storage is unavailable.  Scope is 'A' (rows + markers),
- * for a remote @a cptr too (M2): this server stores the markers and
- * relays them on, and in a chain that is the only way a split-era marker
- * on the far side reaches the account's own server.  Skips a
+ * A no-op when storage is unavailable.  Scope is 'A' (rows + markers)
+ * when @a cptr is a local client (MyConnect), else 'R' (rows only) --
+ * markers are only useful to notify a client THIS server owns.  Skips a
  * remote @a cptr still mid-burst from this server's point of view
- * (Task 10's EOB queue re-pulls it once the burst ends instead).
- * Otherwise sends "MD ? 0 <scope> <account>" (seq 0: unqueued, Task 10's
- * EOB queue numbers its own requests) to every directly-connected
- * IRCv3-aware server link not itself mid-burst, except a link that
- * account was already pulled from within MDSYNC_PULL_INTERVAL at a scope
- * that covers this one.  The window is per link: one split off at the
- * last pull is asked again once it is back.  Replies come back through the
+ * (Task 10's EOB queue re-pulls it once the burst ends instead).  Skips
+ * when @a account was already pulled within MDSYNC_PULL_INTERVAL at a
+ * scope that covers this one (mdsync_note_pulled's table).  Otherwise
+ * sends "MD ? 0 <scope> <account>" (seq 0: unqueued, Task 10's EOB queue
+ * numbers its own requests) to every directly-connected IRCv3-aware
+ * server link not itself mid-burst.  Replies come back through the
  * existing "=account" row receiver and ms_markread.
  * @param[in] cptr The client that just attached @a account.
  * @param[in] account Account name.
  */
 extern void mdsync_on_attach(struct Client *cptr, const char *account);
+
+/** Record that @a account was just pulled at @a scope, for
+ * mdsync_on_attach's dedup table (and Task 10's EOB re-pull, which
+ * shares it).  Keyed by @a account casefolded the way every store key
+ * is; the table holds MDSYNC_PULL_TABLE_SIZE accounts and is cleared
+ * whole, not evicted one at a time, when a new account finds it full.
+ * @param[in] account Account name.
+ * @param[in] scope 'A' (rows + markers) or 'R' (rows only).
+ */
+extern void mdsync_note_pulled(const char *account, char scope);
 
 /** Re-pull every attached account from @a link at the end of its
  * burst to us (ms_end_of_burst's MyConnect(sptr) branch): a relink can
@@ -273,11 +294,12 @@ extern void mdsync_on_attach(struct Client *cptr, const char *account);
  * missed writes, so every account attached anywhere on the network is
  * asked of it, not just the ones it introduced.  Walks GlobalClientList
  * for IsUser && IsAccount clients, dedupes by folded account name, and
- * asks each at scope 'A' (rows + markers, as mdsync_on_attach).
- * Queues every one of them regardless of mdsync_on_attach's 60s window
- * (another peer's pull may have already satisfied it; this relinking
- * link still needs asking), and immediately notes each pulled from
- * @a link so a near-simultaneous attach pull does not also ask it.
+ * scopes each one 'A' if any client of it is local (MyConnect; a held
+ * ghost counts) or 'R' otherwise.  Queues every one of them regardless
+ * of mdsync_on_attach's 60s window (another peer's pull may have
+ * already satisfied it; this relinking link still needs asking), 'A'
+ * entries first, then 'R', and immediately calls mdsync_note_pulled on
+ * each so a near-simultaneous attach pull does not also ask for it.
  * Sends the first <=16-account "MD ? <seq> <scope> ..." batch itself;
  * mdsync_on_pull_end sends the rest, one batch in flight at a time.  A
  * no-op when @a link is not IRCv3-aware, storage is unavailable, or no

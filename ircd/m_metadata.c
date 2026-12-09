@@ -3213,7 +3213,21 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
       vis = md_notify_vis(&old, &in, vis);
   }
 
-  merge_rc = metadata_account_merge(account_name, wire_key, &in);
+  /* No store here (M8): nothing to judge the row against, but the
+   * servers behind this one still need it, so it is taken -- applied to
+   * memory and relayed unchanged, as the unstamped form does: a hub whose
+   * store did not open must not cut account metadata off for everything
+   * behind it.  Memory holds no stamp, so two writes that cross can leave
+   * this server's own clients on the losing one until the next write;
+   * stored servers still converge.  A delete is told as the entry it
+   * removes was visible, and to nobody when this server held none
+   * (metadata_account_live_vis reads memory without a store). */
+  if (!metadata_lmdb_is_available()) {
+    merge_rc = 1;
+    if (tombstone && !metadata_account_live_vis(account_name, wire_key, &vis))
+      merge_rc = 2;
+  } else
+    merge_rc = metadata_account_merge(account_name, wire_key, &in);
   if (merge_rc != 1 && merge_rc != 2)
     return 0;   /* kept the local version (0), or a store error (-1): no relay */
 
