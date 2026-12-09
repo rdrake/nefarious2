@@ -2812,6 +2812,9 @@ struct FedCtxPair {
  * (hm_context_parent). */
 #define FED_K_DECL_MAX 16
 
+/** A set of stores, by server_ad_index. */
+DECLARE_FLAGSET(FedStores, MAX_AD_SERVERS);
+
 struct FedRequest {
   char reqid[32];                     /**< Request ID */
   /** The row types the request reads (requester_type_mask at its start):
@@ -2859,13 +2862,19 @@ struct FedRequest {
                                        *   this page's was: strict presence, and a
                                        *   requester with no account (a responder
                                        *   filters only by account presence) */
-  unsigned char e_seen[MAX_AD_SERVERS / 8]; /**< responders whose CH E arrived (dup guard) */
+  /** The stores that still owe this request their CH E, on the page leg
+   * and on the children leg: set as each CH Q goes out (fed_note_asked),
+   * cleared by that store's E or its departure (fed_settle), whichever
+   * comes first.  So an E from a store not asked on that leg, a second E,
+   * or one after the store was counted off as it left changes nothing
+   * (H6; a duplicate E used to complete the request without the others'
+   * rows, audit 2026-09-06 #14). */
+  struct FedStores owed, k_owed;
   /* The children request (CH Q K, W5 Task 14): its own reply leg, under
    * <reqid>K (find_fed_request_leg).  Its replies never touch fed_count,
    * fed_truncated, cut, partial or ctx_pairs: a context gap is never
    * partial (user decision 2026-11-08 15:08). */
   int k_pending;                      /**< K-capable stores whose last-line E has not come */
-  unsigned char k_e_seen[MAX_AD_SERVERS / 8]; /**< children leg CH E dup guard */
   struct HistoryMessage *k_msgs;      /**< the children (is_context, ctx_parent set) */
   int k_count;
   struct FedCtxPair k_decl[FED_K_DECL_MAX]; /**< children leg CH C, removed on match */
@@ -2936,6 +2945,7 @@ static unsigned long fed_reqid_counter = 0;
 #define CH_T_MAX_ROWS 500
 
 static int server_ad_index(struct Client *server);   /* below */
+static void fed_note_asked(struct FedRequest *req, struct Client *server, int k_leg);
 
 /** Context for federated TARGETS query, stored in FedRequest.cb_data. */
 struct TargetsFedContext {
@@ -3481,6 +3491,7 @@ static struct FedRequest *start_fed_targets_query(
        * (parv[11]; a middle hop re-emits it, older responders ignore it). */
       sendcmdto_one(&me, CMD_CHATHISTORY, server, "Q * T %s %d %s %s * P%s 0 %s",
                     s2s_ref, limit, reqid, dest_yxx, req->client_yxx, idtok);
+      fed_note_asked(req, server, 0);
     }
   }
 
@@ -4351,6 +4362,65 @@ static int server_ad_index(struct Client *server)
   return base64toint(cli_yxx(server));
 }
 
+/** @a req asked @a server (on the children leg when @a k_leg): called as
+ * each CH Q goes out; it owes its E now. */
+static void fed_note_asked(struct FedRequest *req, struct Client *server, int k_leg)
+{
+  int si = server_ad_index(server);
+
+  if (si >= 0 && si < MAX_AD_SERVERS)
+    FlagSet(k_leg ? &req->k_owed : &req->owed, si);
+}
+
+/** The store at @a si answered or left: is that its E, owed on this leg
+ * (@a set), settled now?  0 when it owed none (never asked on this leg,
+ * already answered, or counted off). */
+static int fed_settle(struct FedStores *set, int si)
+{
+  if (si < 0 || si >= MAX_AD_SERVERS || !FlagHas(set, si))
+    return 0;
+  FlagClr(set, si);
+  return 1;
+}
+
+/** The server @a server has left (its SQUIT, or that of a server on the
+ * path to it).  Every request that asked it and has not had its CH E
+ * counts it off now, on each leg, as its E would have: a page leg it
+ * never answered cuts the page (partial; not timed_out -- the requester
+ * did not wait for it, so a bouncer catch-up's DM federation goes on),
+ * a children leg costs context only (counted unanswered).  A request
+ * left with nothing to wait for completes from its own timer, moved to
+ * expire now: completion sends to clients, and this runs inside the
+ * server's exit.  Without this a request waited CHATHISTORY_TIMEOUT for
+ * a store that was gone (H6). */
+static void chathistory_fed_store_gone(struct Client *server)
+{
+  int si = server_ad_index(server);
+  int i;
+
+  for (i = 0; i < MAX_FED_REQUESTS; i++) {
+    struct FedRequest *req = fed_requests[i];
+    int changed = 0;
+
+    if (!req || req->response_sent)
+      continue;
+    if (fed_settle(&req->owed, si)) {
+      req->servers_pending--;
+      req->fed_truncated = 1;
+      req->cut = 1;
+      changed = 1;
+    }
+    if (fed_settle(&req->k_owed, si)) {
+      req->k_pending--;
+      fed_children_unanswered++;
+      changed = 1;
+    }
+    if (changed && req->servers_pending <= 0 && req->k_pending <= 0
+        && req->timer_active)
+      timer_chg(&req->timer, TT_ABSOLUTE, CurrentTime);
+  }
+}
+
 /** Find or create advertisement entry for a server.
  * @param[in] server Server client.
  * @return Pointer to ChathistoryAd or NULL on failure.
@@ -4467,6 +4537,7 @@ void clear_server_ad(struct Client *server)
   int i;
   if (idx < 0)
     return;
+  chathistory_fed_store_gone(server);   /* requests waiting on it: not any more */
   if (server_ads[idx] && server_ads[idx]->has_advertisement
       && server_ads[idx]->is_storage_server)
     absence_open(idx);   /* a known store is going away: remember it */
@@ -5472,6 +5543,7 @@ static struct FedRequest *start_redact_catchup(const char *store_yxx, uint64_t s
   req->timer_active = 1;
   sendcmdto_one(&me, CMD_CHATHISTORY, server, "Q * D %llu %d %s %s",
                 (unsigned long long)since_ms, req->limit, reqid, store_yxx);
+  fed_note_asked(req, server, 0);
   Debug((DEBUG_DEBUG, "REDACT catch-up: asked %s since %llu (round %d)",
          store_yxx, (unsigned long long)since_ms, round));
   return req;
@@ -6752,6 +6824,7 @@ static struct FedRequest *start_fed_query_ex(struct Client *sptr, const char *ta
                       target, s2s_subcmd, s2s_ref, limit, reqid, dest_yxx,
                       s2s_ref2[0] ? s2s_ref2 : "*",
                       token, req->client_yxx, mask);
+        fed_note_asked(req, server, 0);
         pages_sent++;
       }
 
@@ -6762,6 +6835,7 @@ static struct FedRequest *start_fed_query_ex(struct Client *sptr, const char *ta
         fed_children_lines += send_children_request(server, dest_yxx, target, kreqid,
                                                      token, req->client_yxx, mask,
                                                      kids, k_n, room);
+        fed_note_asked(req, server, 1);
         req->k_pending++;
         fed_children_asked++;
       }
@@ -7096,7 +7170,6 @@ int start_redact_fed_query(struct Client *sptr, struct Channel *chptr,
   char reqid[32];
   char s2s_ref[HISTORY_MSGID_LEN + 2];  /* M<msgid>\0 */
   int i, server_count;
-  struct DLink *lp;
   int free_slots = 0;
 
   /* Check if federation is enabled */
@@ -7147,7 +7220,6 @@ int start_redact_fed_query(struct Client *sptr, struct Channel *chptr,
                 cli_yxx(cli_user(sptr)->server), cli_yxx(sptr));
   req->local_msgs = NULL;
   req->local_count = 0;
-  req->servers_pending = server_count;
   req->start_time = CurrentTime;
   req->limit = 1;
   req->ops_override = 0;
@@ -7169,17 +7241,26 @@ int start_redact_fed_query(struct Client *sptr, struct Channel *chptr,
             feature_int(FEAT_CHATHISTORY_TIMEOUT));
   req->timer_active = 1;
 
-  /* Send CH Q X to storage servers */
-  for (lp = cli_serv(&me)->down; lp; lp = lp->next) {
-    struct Client *server = lp->value.cptr;
+  /* CH Q X to every storage server counted above, each addressed (a
+   * store asked through a hop answers under its own numeric, and owes the
+   * E it is waited for; fed_settle).  The line used to go to the direct
+   * links only, which relayed it on, so a store behind one was waited for
+   * and never recorded as asked (H6). */
+  req->servers_pending = 0;
+  for (i = 0; i < MAX_AD_SERVERS; i++) {
+    struct ChathistoryAd *ad = server_ads[i];
+    struct Client *server;
+    char dest_yxx[4];
 
-    if (is_ulined_server(server))
+    if (!ad || !ad->has_advertisement || !ad->is_storage_server)
       continue;
-    if (!has_chathistory_advertisement(server))
+    server = FindNServer(inttobase64(dest_yxx, i, 2));
+    if (!server || server == &me || is_ulined_server(server))
       continue;
-
-    sendcmdto_one(&me, CMD_CHATHISTORY, server, "Q %s X %s 1 %s",
-                  target, s2s_ref, reqid);
+    sendcmdto_one(&me, CMD_CHATHISTORY, server, "Q %s X %s 1 %s %s",
+                  target, s2s_ref, reqid, dest_yxx);
+    fed_note_asked(req, server, 0);
+    req->servers_pending++;
   }
 
   return 0;
@@ -7328,6 +7409,7 @@ static void autoreplay_next_channel(struct AutoReplayContext *ctx)
                       channame, ctx->timestamp[0] ? ctx->timestamp : "*",
                       ctx->limit, reqid, dest_yxx, ctx->client_yxx,
                       ctx->type_mask);
+        fed_note_asked(req, server, 0);
       }
     }
 
@@ -8378,6 +8460,7 @@ static struct FedRequest *start_fed_search(struct Client *sptr, const char *targ
                   target, before_unix, limit, reqid, dest_yxx,
                   after_unix && after_unix[0] ? after_unix : "*",
                   req->client_yxx, requester_type_mask(sptr), sel);
+    fed_note_asked(req, server, 0);
   }
   return req;
 }
@@ -8634,6 +8717,12 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
                         dest_numeric);
         return 0;
       }
+      /* A destination gone from here (it left while the query was on its
+       * way): nobody answers for it.  Its requester counts it off when its
+       * departure gets there; an answer from this hop instead, under its
+       * own numeric, would be taken for a store's (H6). */
+      if (!dest)
+        return 0;
       /* dest_numeric is us — fall through to local processing.
        * Don't propagate (query was targeted at us specifically). */
     }
@@ -9516,12 +9605,8 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
      * row, and that is not partial (user decision 2026-11-08 15:08). */
     if (k_leg) {
       unsigned int kflags = ch_e_flags((parc > 4 && parv[4]) ? parv[4] : NULL);
-      int si = server_ad_index(sptr);
-      if (si >= 0 && si < MAX_AD_SERVERS) {
-        if (req->k_e_seen[si >> 3] & (1u << (si & 7)))
-          return 0;
-        req->k_e_seen[si >> 3] |= (unsigned char)(1u << (si & 7));
-      }
+      if (!fed_settle(&req->k_owed, server_ad_index(sptr)))
+        return 0;   /* not owed on this leg (fed_settle) */
       if (kflags)
         Debug((DEBUG_DEBUG, "CH E %s from %s: children leg %s%s", reqid, cli_name(sptr),
                (kflags & CH_E_UNANSWERED) ? "unanswered" : "",
@@ -9531,6 +9616,11 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
         complete_fed_request(req);
       return 0;
     }
+
+    /* Once per store asked on this leg, before its flags apply: an E it
+     * did not owe changes nothing (fed_settle). */
+    if (!fed_settle(&req->owed, server_ad_index(sptr)))
+      return 0;
 
     /* Optional trailing flags (letters, any order): T = that server's
      * result hit its limit; U = that server never answered the query at
@@ -9548,17 +9638,6 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
         req->cut = 1;   /* a responder never answered: partial, never advance the watermark */
     }
 
-    /* Decrement pending count -- once per responder: a duplicate CH E
-     * from one server completed the request without the others' rows
-     * (audit 2026-09-06 #14). */
-    {
-      int si = server_ad_index(sptr);
-      if (si >= 0 && si < MAX_AD_SERVERS) {
-        if (req->e_seen[si >> 3] & (1u << (si & 7)))
-          return 0;
-        req->e_seen[si >> 3] |= (unsigned char)(1u << (si & 7));
-      }
-    }
     req->servers_pending--;
 
     /* If all servers have responded -- on both legs: a children request

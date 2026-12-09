@@ -21,11 +21,18 @@
  * (CH W, or CH WB in pieces), and two of them can forward the same row
  * to one store at once: the same rule holds there, per forwarder.
  *
+ * The request ends when every store it asked has sent its last line (CH
+ * E) or left (H6).  Each store owes one E per leg it was asked on: an E
+ * from a store not asked there, a second one, or one after the store was
+ * counted off as it left changes nothing, flags included; a departure
+ * that leaves nothing to wait for moves the request's timer to now.  A
+ * hop drops a query addressed to a store it no longer knows.
+ *
  * m_chathistory.c is included, compiled with -ffunction-sections and
  * linked with --gc-sections (as chathistory_search_job_cmocka does), so
  * the program keeps ms_chathistory() and what it reaches.  Only the CH B
- * path may run: the rest of the ircd is named at the end of this file so
- * the program links, and fails the case if it is reached.
+ * and CH E paths may run: the rest of the ircd is named at the end of this
+ * file so the program links, and fails the case if it is reached.
  */
 #include "config.h"
 
@@ -69,6 +76,10 @@ struct Client *FindNServer(const char *numeric)
 }
 
 static int rows_lost;             /**< "lost a peer's row" notices */
+/* A request's timer: deleted when it completes early, moved to expire now
+ * when a departure leaves it nothing to wait for. */
+static int timer_dels, timer_chgs;
+static time_t timer_chg_to;
 static int nstored;               /**< rows the store took (CH W/WB) */
 static char stored[8][HISTORY_CONTENT_LEN];
 
@@ -511,6 +522,159 @@ static void the_request_s_end_takes_its_pieces(void **state)
   assert_int_equal(chunks_held(), 0);
 }
 
+/* ------------------------------------------------------------------ */
+/* Who still owes the request its CH E (H6)                            */
+/* ------------------------------------------------------------------ */
+
+static int completions;          /**< the request's completion ran */
+
+static void completed(struct FedRequest *r)
+{
+  completions++;
+}
+
+/** The request asked X and Y for their page, and X for the children of a
+ * row, its timer running. */
+static void asked_x_and_y(void)
+{
+  fed_note_asked(req, &store_x, 0);
+  fed_note_asked(req, &store_y, 0);
+  req->servers_pending = 2;
+  fed_note_asked(req, &store_x, 1);
+  req->k_pending = 1;
+  req->completion_cb = completed;
+  req->timer_active = 1;
+  completions = timer_dels = timer_chgs = 0;
+}
+
+/** One CH E line from @a store over @a link: its last line for @a reqid,
+ * with @a flags (NULL: none). */
+static void e_line(struct Client *link, struct Client *store, const char *reqid,
+                   const char *flags)
+{
+  char *parv[6];
+  int parc = 0;
+
+  parv[parc++] = cli_name(store);
+  parv[parc++] = "E";
+  parv[parc++] = (char *)reqid;
+  parv[parc++] = "0";
+  if (flags)
+    parv[parc++] = (char *)flags;
+  parv[parc] = NULL;
+  ms_chathistory(link, store, parc, parv);
+}
+
+/** A hop that lost X while X's query was on its way answered for itself,
+ * under its own numeric (it was never asked), and X then left: the hop's
+ * E counts for nobody, X is counted off, and the request still waits for
+ * Y, whose rows are not lost. */
+static void an_e_from_a_store_not_asked_changes_nothing(void **state)
+{
+  asked_x_and_y();
+  e_line(&hub, &hub, REQID, "U");
+  assert_int_equal(req->servers_pending, 2);
+  assert_false(req->cut);
+  chathistory_fed_store_gone(&store_x);
+  assert_int_equal(req->servers_pending, 1);
+  assert_true(req->cut);
+  e_line(&hub, &store_x, REQID, NULL);           /* late: counted off */
+  assert_int_equal(req->servers_pending, 1);
+  assert_int_equal(completions, 0);
+  e_line(&hub, &store_y, REQID, NULL);
+  assert_int_equal(req->servers_pending, 0);
+  assert_int_equal(req->k_pending, 0);            /* X's children: gone too */
+  assert_int_equal(completions, 1);
+}
+
+/** A second E from a store changes nothing: not its count, nor its
+ * flags (an unanswered or truncated mark it did not send the first time). */
+static void a_second_e_changes_nothing(void **state)
+{
+  asked_x_and_y();
+  e_line(&hub, &store_x, REQID, NULL);
+  e_line(&hub, &store_x, REQID, "TU");
+  assert_int_equal(req->servers_pending, 1);
+  assert_false(req->cut);
+  assert_false(req->fed_truncated);
+  /* On the children leg: Y was not asked there, X answers once. */
+  e_line(&hub, &store_y, REQID "K", NULL);
+  assert_int_equal(req->k_pending, 1);
+  e_line(&hub, &store_x, REQID "K", NULL);
+  e_line(&hub, &store_x, REQID "K", NULL);
+  assert_int_equal(req->k_pending, 0);
+  assert_int_equal(completions, 0);
+}
+
+/** X answers its page, then leaves before its children E: context only,
+ * counted unanswered, the page not cut for it; Y still owes its page. */
+static void a_children_leg_store_leaving_costs_context_only(void **state)
+{
+  unsigned long unanswered = fed_children_unanswered;
+
+  asked_x_and_y();
+  e_line(&hub, &store_x, REQID, NULL);
+  chathistory_fed_store_gone(&store_x);
+  assert_int_equal(req->k_pending, 0);
+  assert_int_equal(fed_children_unanswered, unanswered + 1);
+  assert_false(req->cut);
+  assert_int_equal(req->servers_pending, 1);
+  assert_int_equal(timer_chgs, 0);
+}
+
+/** A store not asked changes nothing at its departure; nor does any store
+ * for a request already answered. */
+static void a_store_not_waited_for_changes_nothing(void **state)
+{
+  asked_x_and_y();
+  chathistory_fed_store_gone(&hub);
+  e_line(&hub, &store_y, REQID, NULL);
+  chathistory_fed_store_gone(&store_y);
+  assert_int_equal(req->servers_pending, 1);
+  assert_false(req->cut);
+  req->response_sent = 1;
+  chathistory_fed_store_gone(&store_x);
+  assert_int_equal(req->servers_pending, 1);
+  assert_int_equal(req->k_pending, 1);
+  assert_int_equal(timer_chgs, 0);
+}
+
+/** X answers both legs, then Y leaves: nothing is left to wait for, so the
+ * request's timer is moved to expire now -- completion sends to clients,
+ * and this runs inside Y's exit -- and when it does, the page is cut but
+ * not timed out (nobody waited for Y). */
+static void the_last_asked_store_leaving_completes_the_page(void **state)
+{
+  struct Event ev;
+
+  asked_x_and_y();
+  e_line(&hub, &store_x, REQID, NULL);
+  e_line(&hub, &store_x, REQID "K", NULL);
+  chathistory_fed_store_gone(&store_y);
+  assert_int_equal(completions, 0);
+  assert_int_equal(timer_chgs, 1);
+  assert_int_equal(timer_chg_to, CurrentTime);
+
+  memset(&ev, 0, sizeof(ev));
+  ev.ev_type = ET_EXPIRE;
+  ev.ev_gen.gen_timer = &req->timer;
+  t_data(&req->timer) = req;
+  fed_timeout_callback(&ev);
+  assert_int_equal(completions, 1);
+  assert_true(req->cut);
+  assert_false(req->timed_out);
+}
+
+/** A hop gets a query addressed to a store it no longer knows (it left
+ * while the query was on its way): dropped, neither forwarded nor answered
+ * here, under this server's numeric, as if it were that store's answer. */
+static void a_query_for_a_store_gone_from_here_is_dropped(void **state)
+{
+  char *parv[] = { "a.test", "Q", "#chan", "L", "*", "50", "ABq9", "IJ", NULL };
+
+  assert_int_equal(ms_chathistory(&hub, &hub, 8, parv), 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -524,6 +688,12 @@ int main(void)
     cmocka_unit_test_setup_teardown(the_longest_msgids_are_kept_whole, setup, teardown),
     cmocka_unit_test_setup_teardown(two_forwarders_interleaved_on_one_link, setup, teardown),
     cmocka_unit_test_setup_teardown(the_request_s_end_takes_its_pieces, setup, teardown),
+    cmocka_unit_test_setup_teardown(an_e_from_a_store_not_asked_changes_nothing, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_second_e_changes_nothing, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_children_leg_store_leaving_costs_context_only, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_store_not_waited_for_changes_nothing, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_last_asked_store_leaving_completes_the_page, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_query_for_a_store_gone_from_here_is_dropped, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
@@ -611,9 +781,23 @@ time_t history_live_incarnation(const char *p0) { never("history_live_incarnatio
 time_t stale_limit(void) { never("stale_limit"); }
 uint64_t history_parse_ms(const char *p0) { never("history_parse_ms"); }
 uint64_t history_redact_watermark_get(void) { never("history_redact_watermark_get"); }
-unsigned int base64toint(const char *p0) { never("base64toint"); }
+/* The stores' table indexes (server_ad_index): any distinct numbers. */
+unsigned int base64toint(const char *p0)
+{
+  static const char *const known[] = { "AB", "CD", "EF", "GH", "IJ" };
+  unsigned int i;
+
+  for (i = 0; i < sizeof(known) / sizeof(known[0]); i++)
+    if (!strcmp(p0, known[i]))
+      return i + 1;
+  never("base64toint");
+}
 unsigned int ch_ad_features(const char *p0) { never("ch_ad_features"); }
-unsigned int ch_e_flags(const char *p0) { never("ch_e_flags"); }
+unsigned int ch_e_flags(const char *p0)
+{
+  return !p0 ? 0 : (strchr(p0, 'T') ? CH_E_TRUNCATED : 0)
+                   | (strchr(p0, 'U') ? CH_E_UNANSWERED : 0);
+}
 void add_isupport_i(const char *p0, int p1) { never("add_isupport_i"); }
 void del_isupport(const char *p0) { never("del_isupport"); }
 void history_format_ms(char *p0, size_t p1, uint64_t p2) { never("history_format_ms"); }
@@ -633,4 +817,10 @@ void sendcmdto_serv_butone_v3(struct Client *p0, const char *p1, const char *p2,
 void sendrawto_one(struct Client *p0, const char *p1, ...) { never("sendrawto_one"); }
 void store_job_start(struct StoreJob *p0) { never("store_job_start"); }
 void timer_add(struct Timer *p0, EventCallBack p1, void *p2, enum TimerType p3, time_t p4) { never("timer_add"); }
-void timer_del(struct Timer *p0) { never("timer_del"); }
+void timer_del(struct Timer *p0) { timer_dels++; }
+void timer_chg(struct Timer *p0, enum TimerType type, time_t value)
+{
+  assert_int_equal(type, TT_ABSOLUTE);
+  timer_chgs++;
+  timer_chg_to = value;
+}
