@@ -520,6 +520,58 @@ static void the_clock_starts_past_every_stored_stamp(void **state)
   assert_int_equal(st.node, 5);
 }
 
+/* M1: a resumed pull walks an account's stamped rows in key order, after
+ * the key it was cut at. */
+struct after_seen { int n; char keys[8][32]; int tomb[8]; char vals[8][32]; };
+
+static int after_cb(const char *key, const struct md_version *v, void *arg)
+{
+  struct after_seen *a = arg;
+
+  assert_true(a->n < 8);
+  snprintf(a->keys[a->n], sizeof(a->keys[0]), "%s", key);
+  a->tomb[a->n] = v->tombstone;
+  snprintf(a->vals[a->n], sizeof(a->vals[0]), "%.*s", (int)v->vlen,
+           v->value ? v->value : "");
+  return ++a->n >= 3;   /* stop after three */
+}
+
+static void a_resumed_walk_goes_in_key_order_after_the_key(void **state)
+{
+  struct after_seen a;
+
+  (void)state;
+  assert_int_equal(metadata_account_set_permanent("gus", "c", "3", 0), 0);
+  assert_int_equal(metadata_account_set_permanent("gus", "a", "1", 0), 0);
+  assert_int_equal(metadata_account_set_permanent("gus", "d", "4", 0), 0);
+  assert_int_equal(metadata_account_set_permanent("gus", "b", NULL, 0), 0);
+  assert_int_equal(metadata_account_set_permanent("gusx", "a", "x", 0), 0);
+  put_value("gus", "bz", "unstamped");      /* no clock row: 0.0.0 */
+
+  memset(&a, 0, sizeof(a));
+  assert_int_equal(metadata_account_foreach_version_after("GUS", "", after_cb,
+                                                          &a), 3);
+  assert_string_equal(a.keys[0], "a");
+  assert_string_equal(a.vals[0], "1");
+  assert_string_equal(a.keys[1], "b");
+  assert_int_equal(a.tomb[1], 1);
+  assert_string_equal(a.keys[2], "bz");
+
+  memset(&a, 0, sizeof(a));
+  assert_int_equal(metadata_account_foreach_version_after("gus", "c", after_cb,
+                                                          &a), 1);
+  assert_string_equal(a.keys[0], "d");       /* then the account ends */
+  assert_string_equal(a.vals[0], "4");
+
+  memset(&a, 0, sizeof(a));
+  assert_int_equal(metadata_account_foreach_version_after("gus", "bb",
+                                                          after_cb, &a), 3);
+  assert_string_equal(a.keys[0], "bz");      /* after a key since deleted */
+  assert_string_equal(a.vals[0], "unstamped");
+  assert_string_equal(a.keys[1], "c");
+  assert_string_equal(a.keys[2], "d");
+}
+
 /** A stamp further ahead than HLC_MAX_FORWARD_MS (a store written under
  * a wrong clock) moves the clock no further than the bound -- the most
  * a peer's reading could move it. */
@@ -1739,6 +1791,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_limit_below_a_minute_is_a_minute, setup, teardown),
     cmocka_unit_test_setup_teardown(the_clear_floor_lives_at_least_the_limit, setup, teardown),
     cmocka_unit_test_setup_teardown(the_clock_starts_past_every_stored_stamp, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_resumed_walk_goes_in_key_order_after_the_key, setup, teardown),
     cmocka_unit_test_setup_teardown(the_seed_is_bounded_like_a_peer, setup, teardown),
     cmocka_unit_test_setup_teardown(bad_rows_are_passed_over, setup, teardown),
     cmocka_unit_test_setup_teardown(old_rows_leave_the_clock_be, setup, teardown),
