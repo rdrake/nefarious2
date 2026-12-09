@@ -269,8 +269,11 @@ int ms_end_of_burst(struct Client* cptr, struct Client* sptr, int parc, char* pa
     /* Re-advertise storage servers already known to us so the new peer
      * can federate to the whole network, not just its own subtree
      * (audit 2026-09-06 #21).  Independent of OUR storage: the relay-only
-     * hub is exactly the topology that needs it (re-review R11). */
-    if (IsIRCv3Aware(sptr))
+     * hub is exactly the topology that needs it (re-review R11).
+     * A link that was gated at this EB gets them at its release instead
+     * (server_release_burst_gate): the ads relayed to it meanwhile were
+     * dropped, so the reflood must come after the gate, and once. */
+    if (IsIRCv3Aware(sptr) && !was_gated)
       chathistory_reflood_ads(sptr);
   }
 
