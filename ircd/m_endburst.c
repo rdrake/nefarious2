@@ -160,6 +160,11 @@ int ms_end_of_burst(struct Client* cptr, struct Client* sptr, int parc, char* pa
    * ahead of their traffic. */
   chathistory_server_eob(sptr);
 
+  /* M9: a fork server this EB brings in behind a stock one gets no
+   * metadata from this side; say so (for every EB: a server linking to a
+   * stock hub later is told by its own). */
+  mdsync_legacy_path_notice(sptr);
+
   /* Convergence-completion event: a gated peer waiting only because
    * this one was IsBurst can release its gate now (subject to the
    * other condition, hs_restore_pending, also being clear). */
