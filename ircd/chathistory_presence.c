@@ -1660,13 +1660,13 @@ static int presence_row_hook(const struct HistoryMessage *msg, int reverse,
   return 0;
 }
 
-/** presence_query_filter_open for @a anchor (an account, or a session id
- * when @a is_session; NULL: the requester has none). */
-static struct PresenceQueryFilter *query_filter_open_anchor(
-    const char *anchor, int is_session, const char *target,
-    int effective_override, int *rc_out)
+struct PresenceQueryFilter *presence_query_filter_open(
+    struct Client *requestor, const char *target, int effective_override,
+    int *rc_out)
 {
   struct Channel *chptr;
+  const char *anchor;
+  int is_session = 0;
   struct PresenceQueryFilter *pf;
 
   if (rc_out)
@@ -1681,6 +1681,7 @@ static struct PresenceQueryFilter *query_filter_open_anchor(
   if (chptr && (chptr->mode.exmode & EXMODE_PUBLICHISTORY))
     return NULL;
 
+  anchor = presence_anchor_for(requestor, &is_session);
   if (!anchor) {
     /* Mirrors presence_filter_messages: broken identity state fails
      * CLOSED.  The caller answers an empty, complete page. */
@@ -1709,24 +1710,6 @@ static struct PresenceQueryFilter *query_filter_open_anchor(
   if (rc_out)
     *rc_out = 1;
   return pf;
-}
-
-struct PresenceQueryFilter *presence_query_filter_open(
-    struct Client *requestor, const char *target, int effective_override,
-    int *rc_out)
-{
-  int is_session = 0;
-  const char *anchor = presence_anchor_for(requestor, &is_session);
-
-  return query_filter_open_anchor(anchor, is_session, target, effective_override,
-                                  rc_out);
-}
-
-struct PresenceQueryFilter *presence_query_filter_open_account(
-    const char *account, const char *target, int *rc_out)
-{
-  return query_filter_open_anchor(account && account[0] ? account : NULL, 0, target,
-                                  0, rc_out);
 }
 
 struct HistoryRowFilter *presence_query_filter_hook(struct PresenceQueryFilter *pf)

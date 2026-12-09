@@ -278,12 +278,6 @@ extern struct PresenceQueryFilter *presence_query_filter_open(
     struct Client *requestor, const char *target, int effective_override,
     int *rc_out);
 
-/** presence_query_filter_open for a requester known by its account alone
- * (a storage responder that cannot resolve the asking server's numeric,
- * H11): no override, which only the client could show. */
-extern struct PresenceQueryFilter *presence_query_filter_open_account(
-    const char *account, const char *target, int *rc_out);
-
 /** The row hook to hand to history_query_*(); NULL for a NULL filter. */
 extern struct HistoryRowFilter *presence_query_filter_hook(
     struct PresenceQueryFilter *pf);
