@@ -378,6 +378,7 @@ struct PresenceQueryFilter *presence_query_filter_open(struct Client *sptr,
   return the_pf;
 }
 
+
 struct HistoryRowFilter *presence_query_filter_hook(struct PresenceQueryFilter *pf)
 {
   if (!pf)
@@ -1021,6 +1022,56 @@ static void q_page(const char *sub, const char *limit)
   assert_int_equal(ms_chathistory(&origin, &origin, 11, parv), 0);
 }
 
+/** A page query naming its requester: @a req (P<yxx> / F<yxx>) and the
+ * identity token @a idtok (NULL: none, as an older origin sends). */
+static void q_page_as(const char *sub, const char *req, const char *idtok)
+{
+  static char buf[12][64];
+  const char *in[12] = { "CD", "Q", "#chan", sub, "*", "50", "CD7", "AB",
+                         "*", req, "0", idtok ? idtok : "" };
+  char *parv[13];
+  int i, parc = idtok ? 12 : 11;
+
+  for (i = 0; i < parc; i++) {
+    snprintf(buf[i], sizeof(buf[i]), "%s", in[i]);
+    parv[i] = buf[i];
+  }
+  parv[parc] = NULL;
+  pf_opens = pf_closes = 0;
+  assert_int_equal(ms_chathistory(&origin, &origin, parc, parv), 0);
+}
+
+/** H11: a page query's identity token.  A numeric that carries the
+ * account the origin named is filtered by it; one now carrying another
+ * account is not taken for it.  A requester this store cannot resolve --
+ * unknown here, reused, no token, a session token, an override -- walks
+ * unfiltered: a record of its account here may lag. */
+static void a_page_s_requester_is_named_by_its_account(void **state)
+{
+  q_page_as("L", "PCDAAZ", "Aann");          /* not known here */
+  assert_int_equal(pf_opens, 0);
+
+  strcpy(requester_user.account, "bob");     /* the numeric, reused */
+  q_page_as("A", "PCDAAB", "Aann");
+  assert_int_equal(pf_opens, 0);
+
+  strcpy(requester_user.account, "ann");
+  q_page_as("L", "PCDAAB", "Aann");          /* the one it names */
+  assert_int_equal(pf_opens, 1);
+  assert_string_equal(presence_target, "#chan");
+
+  q_page_as("L", "PCDAAZ", NULL);            /* an older origin */
+  assert_int_equal(pf_opens, 0);
+  q_page_as("L", "FCDAAZ", "Aann");          /* :full, unresolved */
+  assert_int_equal(pf_opens, 0);
+
+  /* A requester without an account names its session: a numeric reused
+   * by an account user is not taken for it. */
+  strcpy(requester_user.account, "bob");
+  q_page_as("L", "PCDAAB", "Ssess1");
+  assert_int_equal(pf_opens, 0);
+}
+
 /** The limit text, as the responder answers it. */
 static void the_page_limit_is_read_into_a_bounded_range(void **state)
 {
@@ -1125,6 +1176,7 @@ int main(void)
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test_setup_teardown(the_line_is_copied_into_the_job, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_page_s_requester_is_named_by_its_account, setup, teardown),
     cmocka_unit_test_setup_teardown(without_a_requester_the_walk_is_unfiltered, setup, teardown),
     cmocka_unit_test_setup_teardown(the_limit_is_cut_to_what_a_requester_keeps, setup, teardown),
     cmocka_unit_test_setup_teardown(a_limit_within_the_bound_is_kept, setup, teardown),
@@ -1178,7 +1230,7 @@ size_t ch_ad_letters(const char *p0, char *p1, size_t p2) { never("ch_ad_letters
 unsigned int ch_e_flags(const char *p0) { never("ch_e_flags"); }
 int chathistory_ephemeral_has_target(struct Client *p0, const char *p1) { never("chathistory_ephemeral_has_target"); }
 int chathistory_ephemeral_targets(struct Client *p0, uint64_t p1, struct HistoryTarget **p2) { never("chathistory_ephemeral_targets"); }
-size_t client_find_by_session_id(const char *p0, struct Client **p1, size_t p2) { never("client_find_by_session_id"); }
+size_t client_find_by_session_id(const char *p0, struct Client **p1, size_t p2) { return 0; }
 void del_isupport(const char *p0) { never("del_isupport"); }
 struct ConfItem *find_conf_byhost(struct SLink *p0, const char *p1, int p2) { never("find_conf_byhost"); }
 struct Membership *find_member_link(struct Channel *p0, const struct Client *p1) { never("find_member_link"); }
