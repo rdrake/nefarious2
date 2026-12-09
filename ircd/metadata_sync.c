@@ -18,6 +18,7 @@
 #include "ircd_alloc.h"
 #include "ircd_features.h"
 #include "ircd_log.h"
+#include "ircd_snprintf.h"
 #include "ircd_string.h"
 #include "list.h"
 #include "metadata.h"
@@ -1365,4 +1366,63 @@ void mdsync_on_pull_end(struct Client *link, unsigned long seq)
 
   st->eob_outstanding_seq = 0;
   mdsync_eob_send_next(link, st);
+}
+
+/* ------------------------------------------------------------------ */
+/* M9: servers reached only through a stock server                     */
+/* ------------------------------------------------------------------ */
+
+/** How many servers mdsync_legacy_path_notice() names (last in the
+ * notice, so a line cut at its length loses names, not the advice). */
+#define MDSYNC_LEGACY_NAMED 5
+
+struct mdsync_legacy_walk {
+  unsigned int n;            /**< servers behind a stock one */
+  char names[MDSYNC_LEGACY_NAMED * (2 * HOSTLEN + 10)];
+};
+
+/** Count @a s and the servers behind it, @a via being the stock server
+ * nearest us on the path to @a s (NULL: none so far). */
+static void mdsync_legacy_walk(struct Client *s, struct Client *via,
+                               struct mdsync_legacy_walk *w)
+{
+  struct DLink *lp;
+
+  if (via && !IsService(s)) {
+    if (w->n < MDSYNC_LEGACY_NAMED) {
+      size_t len = strlen(w->names);
+
+      ircd_snprintf(0, w->names + len, sizeof(w->names) - len,
+                    "%s%s (via %s)", len ? ", " : "", cli_name(s),
+                    cli_name(via));
+    }
+    w->n++;
+  }
+  if (!via && !IsIRCv3Aware(s))
+    via = s;
+  for (lp = cli_serv(s)->down; lp; lp = lp->next)
+    mdsync_legacy_walk(lp->value.cptr, via, w);
+}
+
+void mdsync_legacy_path_notice(struct Client *link)
+{
+  struct mdsync_legacy_walk w;
+
+  if (!link || !IsServer(link) || !cli_serv(link))
+    return;
+  memset(&w, 0, sizeof(w));
+  mdsync_legacy_walk(link, NULL, &w);
+  if (!w.n)
+    return;
+  sendto_opmask_butone(0, SNO_NETWORK,
+                       "Metadata: %u server%s reach%s this one only "
+                       "through a stock server. A stock one needs nothing; "
+                       "a fork one gets no metadata from here until it "
+                       "links through fork servers: %s%s",
+                       w.n, w.n == 1 ? "" : "s", w.n == 1 ? "es" : "",
+                       w.names, w.n > MDSYNC_LEGACY_NAMED ? ", ..." : "");
+  log_write(LS_SYSTEM, L_WARNING, 0,
+            "metadata: %u server(s) reach this one only through a stock "
+            "server: %s%s", w.n, w.names,
+            w.n > MDSYNC_LEGACY_NAMED ? ", ..." : "");
 }

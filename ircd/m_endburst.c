@@ -228,6 +228,11 @@ int ms_end_of_burst(struct Client* cptr, struct Client* sptr, int parc, char* pa
      * presence_burst_sync just above. */
     if (IsIRCv3Aware(sptr))
       mdsync_link_eob(sptr);
+    /* M9: a fork server this link brings in behind a stock one gets no
+     * metadata from this side; say so.  Our own links only: a stock leaf
+     * relinking to a stock hub elsewhere tells nothing new, and the fork
+     * server beside that hub is told at its own link. */
+    mdsync_legacy_path_notice(sptr);
     /* Its burst is over: no channel row of it is a TS loser's now. */
     metadata_burst_mark(cptr, NULL, 0);
 
