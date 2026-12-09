@@ -781,7 +781,7 @@ static int metadata_account_set_ts(const char *account, const char *key,
                                     const char *value, time_t timestamp,
                                     int visibility)
 {
-  struct md_stamp st = metadata_account_stamp_next(account, key);
+  struct md_stamp st = metadata_stamp_now();
 
   return metadata_write_versioned(account, key, value, timestamp, visibility, &st);
 }
@@ -848,19 +848,6 @@ static int metadata_clock_get(const char *account, const char *key,
   rc = md_clock_decode((const char *)val.base, val.len, st, tombstone);
   db_val_free(&val);
   return (rc == 0) ? 0 : -1;
-}
-
-/** See include/metadata.h. */
-struct md_stamp metadata_account_stamp_next(const char *account,
-                                            const char *key)
-{
-  struct md_stamp st = metadata_stamp_now();
-  struct md_stamp prev;
-  int tombstone;
-
-  if (metadata_clock_get(account, key, &prev, &tombstone) == 0)
-    md_stamp_beat(&st, &prev);
-  return st;
 }
 
 /** Read one account-metadata row's current version: the clock row,
@@ -1823,7 +1810,6 @@ int metadata_account_forget(const char *name) { (void)name; return -1; }
 int metadata_account_count_keys(const char *account, int limit) { return 0; }
 int metadata_account_purge_expired(void) { return -1; }
 int metadata_account_foreach_key(void (*cb)(const void *key, size_t klen, void *arg), void *arg) { (void)cb; (void)arg; return -1; }
-struct md_stamp metadata_account_stamp_next(const char *account, const char *key) { (void)account; (void)key; return metadata_stamp_now(); }
 int metadata_account_put_versioned(const char *account, const char *key, const char *value, int vis, const struct md_stamp *st) { (void)account; (void)key; (void)value; (void)vis; (void)st; return -1; }
 int metadata_account_get_version(const char *account, const char *key, struct md_version *out, char *valbuf, size_t vlen) { (void)account; (void)key; (void)out; (void)valbuf; (void)vlen; return -1; }
 int metadata_account_merge(const char *account, const char *key, const struct md_version *in) { (void)account; (void)key; (void)in; return -1; }
@@ -3426,8 +3412,8 @@ void metadata_load_account(struct Client *cptr, const char *account)
   cli_metadata(cptr) = list;
 
   /* W4 Task 9: every caller of this function is a point an account
-   * attaches to a client -- pull its rows (and, for a local attach, its
-   * read markers) from the other fork peers, in case this server missed
+   * attaches to a client -- pull its rows and read markers from the
+   * other fork peers, in case this server missed
    * an update made while split off.  Self-guarded (storage, the 60s
    * dedup table, a mid-burst remote attach); see mdsync_on_attach. */
   mdsync_on_attach(cptr, account);
@@ -3680,14 +3666,10 @@ int metadata_channel_merge(struct Channel *chptr, const char *key,
 int metadata_channel_write(struct Channel *chptr, const char *key,
                            const char *value, int vis, struct md_version *out)
 {
-  struct md_version v, cur;
-  char curbuf[METADATA_VALUE_LEN];
+  struct md_version v;
 
   memset(&v, 0, sizeof(v));
   v.st = metadata_stamp_now();
-  if (metadata_channel_get_version(chptr, key, &cur, curbuf,
-                                   sizeof(curbuf)) == 0)
-    md_stamp_beat(&v.st, &cur.st);
   v.tombstone = (value == NULL);
   v.vis = vis;
   v.value = value;

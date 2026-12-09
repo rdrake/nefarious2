@@ -935,13 +935,6 @@ extern void metadata_client_memory_set(struct Client *cptr, const char *key,
  */
 extern struct md_stamp metadata_stamp_now(void);
 
-/** A stamp for a local write of @a account's (or a +R channel's) @a key:
- * now, moved past the stored row's stamp (md_stamp_beat()), so the write
- * wins over a row taken from a peer whose clock runs ahead of ours.  Now
- * alone with no store or no row. */
-extern struct md_stamp metadata_account_stamp_next(const char *account,
-                                                   const char *key);
-
 /** At start-up, once the store is open: move this server's clock past the
  * newest stamp the store holds (account and channel rows, live or
  * tombstone), so a write made right after a restart is never stamped
