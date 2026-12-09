@@ -71,6 +71,13 @@ struct MdSyncLink {
                                         *   sequence number, 0 = none */
   unsigned int eob_requests_sent;  /**< "MD ?" batches sent so far this
                                       *   sweep, for the completion log line */
+  unsigned int eob_answers;        /**< of those, answered ("MD .") */
+  unsigned int eob_unanswered;     /**< of those, passed over unanswered */
+  int eob_waiting;                 /**< the first is past its deadline:
+                                      *   waiting MDSYNC_PULL_GRACE more */
+  time_t eob_deadline;             /**< when the outstanding one is given
+                                      *   up on (M6), 0 = none (or the
+                                      *   sweep waits for its answer) */
 
   /** Review b4: the accounts this server pulled back from this link after
    * answering its pull of an account we hold a CLEAR floor for, with when
@@ -303,8 +310,12 @@ extern void mdsync_note_pulled(const char *account, char scope);
  * Sends the first <=16-account "MD ? <seq> <scope> ..." batch itself;
  * mdsync_on_pull_end sends the rest, one batch in flight at a time.  A
  * no-op when @a link is not IRCv3-aware, storage is unavailable, or no
- * account is attached anywhere.  The queue is freed with the link
- * (mdsync_link_free) if it never finishes draining.
+ * account is attached anywhere.  A request unanswered past
+ * MDSYNC_PULL_DEADLINE is passed over once the link has answered one,
+ * and is not asked again by the sweep; a first request unanswered past
+ * MDSYNC_PULL_DEADLINE + MDSYNC_PULL_GRACE ends the sweep (M6,
+ * metadata_sync.c).  The queue is freed with the link (mdsync_link_free)
+ * if it never finishes draining.
  * @param[in] link The directly-connected server that just finished its
  *            burst to us.
  */
@@ -323,5 +334,15 @@ extern void mdsync_link_eob(struct Client *link);
  * @param[in] seq The sequence number it echoed back.
  */
 extern void mdsync_on_pull_end(struct Client *link, unsigned long seq);
+
+/** Seconds an end-of-burst re-pull request may go unanswered (M6): no
+ * shorter than the pull window (MDSYNC_PULL_INTERVAL, 60), so a sweep's
+ * accounts are out of it by the time one is given up. */
+#define MDSYNC_PULL_DEADLINE 60
+
+/** Seconds more a sweep whose first request went unanswered waits for
+ * it before it ends (M6): a slow peer still gets its sweep, a silent
+ * one gives its queue back. */
+#define MDSYNC_PULL_GRACE 240
 
 #endif /* INCLUDED_metadata_sync_h */

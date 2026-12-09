@@ -16,6 +16,7 @@
 #include "hash.h"
 #include "ircd.h"
 #include "ircd_alloc.h"
+#include "ircd_events.h"
 #include "ircd_features.h"
 #include "ircd_log.h"
 #include "ircd_string.h"
@@ -738,6 +739,13 @@ static int mdsync_marker_cb(const char *target, const char *ts, void *arg)
 /** Minimum gap between two attach-triggered pulls for the SAME account
  * (W4 plan Bounds: "MDSYNC_PULL_INTERVAL"). */
 #define MDSYNC_PULL_INTERVAL 60
+/* A request passed over is past the window this sweep's own note of its
+ * accounts opened, so an attach of one may pull it -- unless another
+ * pull of the account (another link's sweep, an attach) noted it since:
+ * nothing retries a passed-over batch by itself (M6 fix round). */
+#if MDSYNC_PULL_DEADLINE < MDSYNC_PULL_INTERVAL
+#error "a re-pull given up on must be out of the pull window (M6)"
+#endif
 
 static void mdsync_pull_key(char *out, const char *account);
 static void mdsync_send_pull(struct Client *link, unsigned long seq,
@@ -1145,6 +1153,20 @@ static struct mdsync_eob_dedup *mdsync_eob_dedup_slot(
   return NULL;
 }
 
+static void mdsync_sweep_timer_arm(void);
+
+/** End @a st's sweep: free its queue, nothing outstanding. */
+static void mdsync_eob_end(struct MdSyncLink *st)
+{
+  MyFree(st->eob_queue);
+  st->eob_queue = NULL;
+  st->eob_queue_count = 0;
+  st->eob_queue_next = 0;
+  st->eob_outstanding_seq = 0;
+  st->eob_deadline = 0;
+  st->eob_waiting = 0;
+}
+
 /** Send @a link's next EOB batch (<=16 accounts, one scope), or --
  * once its queue is exhausted -- log the completion line and free it.
  * Called once by mdsync_link_eob() to start a sweep, and once more by
@@ -1171,13 +1193,10 @@ static void mdsync_eob_send_next(struct Client *link, struct MdSyncLink *st)
      * least one entry -- mdsync_link_eob never starts one with zero)
      * has fully drained, so eob_queue_count here is never 0. */
     log_write(LS_SYSTEM, L_INFO, 0,
-              "metadata sync with %C: %u accounts in %u requests",
-              link, st->eob_queue_count, st->eob_requests_sent);
-    MyFree(st->eob_queue);
-    st->eob_queue = NULL;
-    st->eob_queue_count = 0;
-    st->eob_queue_next = 0;
-    st->eob_outstanding_seq = 0;
+              "metadata sync with %C: %u accounts in %u requests "
+              "(%u passed over unanswered)", link, st->eob_queue_count,
+              st->eob_requests_sent, st->eob_unanswered);
+    mdsync_eob_end(st);
     return;
   }
 
@@ -1195,6 +1214,9 @@ static void mdsync_eob_send_next(struct Client *link, struct MdSyncLink *st)
   mdsync_send_pull(link, st->eob_outstanding_seq, scope, batch, n);
   st->eob_requests_sent++;
   st->eob_queue_next += (unsigned int)n;
+  st->eob_deadline = CurrentTime + MDSYNC_PULL_DEADLINE;
+  st->eob_waiting = 0;
+  mdsync_sweep_timer_arm();
 }
 
 void mdsync_link_eob(struct Client *link)
@@ -1327,6 +1349,8 @@ void mdsync_link_eob(struct Client *link)
   st->eob_queue_count = total;
   st->eob_queue_next = 0;
   st->eob_requests_sent = 0;
+  st->eob_answers = 0;
+  st->eob_unanswered = 0;
   st->eob_outstanding_seq = 0;
 
   /* Each queued account is noted pulled right away -- not only once
@@ -1364,5 +1388,79 @@ void mdsync_on_pull_end(struct Client *link, unsigned long seq)
   }
 
   st->eob_outstanding_seq = 0;
+  st->eob_answers++;
   mdsync_eob_send_next(link, st);
+}
+
+/** Every end-of-burst re-pull request past its deadline (M6), run by a
+ * periodic timer once any sweep has started.  A link that answered an
+ * earlier request is sent the next batch: one pull it did not answer
+ * (refused, or lost) does not stall the rest.  The batch passed over is
+ * not asked again by this sweep; a late answer still brings its rows,
+ * and otherwise its accounts wait for a later pull (an attach, the
+ * link's next end of burst, a write).  One that has answered none may
+ * not be taking part (an older fork peer, or one that does not see this
+ * server as IRCv3-aware) or may only be slow: its sweep waits
+ * MDSYNC_PULL_GRACE more, sending nothing, and goes on if that
+ * request's answer comes (mdsync_on_pull_end); past that it ends, its
+ * queue freed (M6 fix round: a silent link held it for its life).  Each
+ * is logged.  Timed by CurrentTime, the wall clock, as every ircd timer
+ * is: a step of the clock moves a deadline with it. */
+static void mdsync_sweep_check(void)
+{
+  struct DLink *lp;
+
+  for (lp = cli_serv(&me)->down; lp; lp = lp->next) {
+    struct Client *link = lp->value.cptr;
+    struct MdSyncLink *st = cli_serv(link) ? cli_serv(link)->mdsync : NULL;
+
+    if (!st || !st->eob_deadline || CurrentTime < st->eob_deadline)
+      continue;
+    if (!st->eob_answers) {
+      if (!st->eob_waiting) {
+        log_write(LS_SYSTEM, L_WARNING, 0,
+                  "metadata sync with %C: no answer to its first request in "
+                  "%d s - the sweep of %u accounts waits %d s more for it",
+                  link, MDSYNC_PULL_DEADLINE, st->eob_queue_count,
+                  MDSYNC_PULL_GRACE);
+        st->eob_waiting = 1;
+        st->eob_deadline = CurrentTime + MDSYNC_PULL_GRACE;
+        continue;
+      }
+      log_write(LS_SYSTEM, L_WARNING, 0,
+                "metadata sync with %C: no answer to its first request in "
+                "%d s - the sweep of %u accounts ends", link,
+                MDSYNC_PULL_DEADLINE + MDSYNC_PULL_GRACE, st->eob_queue_count);
+      mdsync_eob_end(st);
+      continue;
+    }
+    st->eob_unanswered++;
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "metadata sync with %C: request %u unanswered in %d s - "
+              "passed over", link, st->eob_requests_sent,
+              MDSYNC_PULL_DEADLINE);
+    st->eob_outstanding_seq = 0;
+    mdsync_eob_send_next(link, st);
+  }
+}
+
+static void mdsync_sweep_timer_cb(struct Event *ev)
+{
+  if (ev_type(ev) == ET_EXPIRE)
+    mdsync_sweep_check();
+}
+
+/** Start the deadline check's periodic timer, once: it runs for the life
+ * of the process, every MDSYNC_PULL_DEADLINE / 4 seconds, and finds
+ * nothing to do while no sweep is out. */
+static void mdsync_sweep_timer_arm(void)
+{
+  static struct Timer timer;
+  static int armed;
+
+  if (armed)
+    return;
+  armed = 1;
+  timer_add(timer_init(&timer), mdsync_sweep_timer_cb, NULL, TT_PERIODIC,
+            MDSYNC_PULL_DEADLINE / 4);
 }
