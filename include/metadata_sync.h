@@ -203,21 +203,39 @@ extern int metadata_client_write(struct Client *src, struct Client *target,
                                  const char *key, const char *value, int vis);
 
 /** Answer a hop-local "MD ?" pull request from @a link: for each of the
- * @a n account names in @a accounts, send every stored version (live row
- * or tombstone, up to 128) via metadata_emit_versioned(&me, link, NULL,
- * ...); when @a scope is 'A', also send up to 256 of that account's
- * newest-by-timestamp read markers as "MR account target ts" (the
- * channel's canonical spelling when the target names a live channel).
- * Finishes with "MD . seq" regardless of scope or whether anything else
- * was sent. A no-op when @a link is not IRCv3-aware.
+ * @a n account names in @a accounts, send the newest stored versions
+ * (live row or tombstone, up to 128) via metadata_emit_versioned(&me,
+ * link, NULL, ...); when @a scope is 'A', also send up to 256 of that
+ * account's newest-by-timestamp read markers as "MR account target ts"
+ * (the channel's canonical spelling when the target names a live
+ * channel).  Finishes with "MD . seq", followed (M1) by the accounts
+ * whose rows were cut, comma-separated, when any was.
+ *
+ * With @a resume (one account; M1), the request picks up a cut answer:
+ * rows only, in store-key order after the folded key @a resume ("" from
+ * the first), up to 128; when more remain the end line is
+ * "MD . seq <acct> +<last key sent or passed>", for the next ask.
+ * A no-op when @a link is not IRCv3-aware.
  * @param[in] link The server that asked (every line goes only to it).
  * @param[in] seq The request's sequence number, echoed back in "MD .".
  * @param[in] scope 'A' (rows + markers) or 'R' (rows only).
  * @param[in] accounts Account names to answer for.
  * @param[in] n Number of entries in @a accounts.
+ * @param[in] resume NULL, or the key to resume after (n is then 1).
  */
 extern void mdsync_answer_pull(struct Client *link, unsigned long seq,
-                               char scope, char *accounts[], int n);
+                               char scope, char *accounts[], int n,
+                               const char *resume);
+
+/** "MD . <seq> <acct>[,<acct>...] [+<key>]" from @a link (M1): its answer
+ * was cut for these accounts.  Ask @a link for the rest of each, rows
+ * only: "MD ? 0 R <acct> +<key>", from @a resume when given (one
+ * account: a resumed answer cut again), else from the first key.  Only
+ * a peer that sends a cut mark is re-asked, so an answerer without this
+ * never sees the resumed form.  Malformed input is ignored.
+ */
+extern void mdsync_on_pull_cut(struct Client *link, char *accounts,
+                               const char *resume);
 
 /** Notice an MD write that exceeded this server's METADATA limits for a
  * peer's row (m_metadata.c metadata_check_received(): a UTF-8 value that
@@ -309,19 +327,6 @@ extern void mdsync_note_pulled(const char *account, char scope);
  *            burst to us.
  */
 extern void mdsync_link_eob(struct Client *link);
-
-/** At @a sptr's end of burst (M9): tell opers of every server it brings
- * (itself and those behind it) that reaches this one only through a
- * server without the 'v' flag.  A stock server relays a SERVER line
- * without the flags it does not know, so a fork server behind one cannot
- * be told from a stock one, and gets no metadata from this side: every
- * MD form goes only to IRCv3-aware links.  One SNO_NETWORK notice and
- * one log line, naming the first few and the legacy server nearest this
- * one on each path; services are left out.  Nothing when none is.
- * @param[in] sptr The server whose END_OF_BURST this is (any, relayed or
- *            direct).
- */
-extern void mdsync_legacy_path_notice(struct Client *sptr);
 
 /** Handle "MD . <seq>" from @a link: if @a seq matches @a link's one
  * outstanding EOB re-pull request (mdsync_link_eob /

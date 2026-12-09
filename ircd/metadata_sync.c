@@ -18,7 +18,6 @@
 #include "ircd_alloc.h"
 #include "ircd_features.h"
 #include "ircd_log.h"
-#include "ircd_snprintf.h"
 #include "ircd_string.h"
 #include "list.h"
 #include "metadata.h"
@@ -773,9 +772,59 @@ static int mdsync_pullback_due(struct Client *link, const char *account)
   return 1;
 }
 
-void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
-                        char *accounts[], int n)
+/** A resumed answer's walk (M1): rows in store-key order after the
+ * resume key, up to MDSYNC_MAX_ROWS sent and MDSYNC_MAX_VISIT visited. */
+struct mdsync_resume_walk {
+  struct Client *link;
+  const char *account;
+  int sent;
+  int visited;
+  int cut;         /**< a row remains past the caps */
+  char last[160];  /**< the last key visited: where the next ask resumes */
+};
+
+static int mdsync_resume_cb(const char *key, const struct md_version *v,
+                            void *arg)
 {
+  struct mdsync_resume_walk *w = (struct mdsync_resume_walk *)arg;
+
+  if (w->sent >= MDSYNC_MAX_ROWS || w->visited >= MDSYNC_MAX_VISIT) {
+    w->cut = 1;
+    return 1;
+  }
+  w->visited++;
+  ircd_strncpy(w->last, key, sizeof(w->last));
+  if (!md_key_replicable(key))
+    return 0;
+  metadata_emit_versioned(&me, w->link, NULL, w->account, key, v);
+  w->sent++;
+  return 0;
+}
+
+/** Answer a resumed ask (M1); see mdsync_answer_pull(). */
+static void mdsync_answer_resume(struct Client *link, unsigned long seq,
+                                 const char *account, const char *resume)
+{
+  struct mdsync_resume_walk w;
+
+  memset(&w, 0, sizeof(w));
+  w.link = link;
+  w.account = account;
+  metadata_account_foreach_version_after(account, resume, mdsync_resume_cb,
+                                         &w);
+  if (w.cut)
+    sendcmdto_one(&me, CMD_METADATA, link, ". %lu %s +%s", seq, account,
+                  w.last);
+  else
+    sendcmdto_one(&me, CMD_METADATA, link, ". %lu", seq);
+}
+
+void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
+                        char *accounts[], int n, const char *resume)
+{
+  /* The accounts whose rows were cut (M1): 16 names of up to
+   * ACCOUNTLEN, comma-separated. */
+  char cut[16 * (ACCOUNTLEN + 1) + 1];
   int i;
 
   if (!link || !accounts || n <= 0)
@@ -789,6 +838,13 @@ void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
   if (!IsIRCv3Aware(link))
     return;
 
+  if (resume) {
+    if (n == 1)
+      mdsync_answer_resume(link, seq, accounts[0], resume);
+    return;
+  }
+
+  cut[0] = '\0';
   for (i = 0; i < n; i++) {
     /* Heap-allocated: ~153KB (MDSYNC_MAX_ROWS * sizeof(struct
      * mdsync_row_candidate), plus the parallel stamps[] array) is
@@ -824,6 +880,12 @@ void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
         ev.vlen = rc->vlen;
         metadata_emit_versioned(&me, link, NULL, accounts[i], rc->key, &ev);
       }
+      if ((rows->capped || rows->visit_capped)
+          && strlen(cut) + strlen(accounts[i]) + 2 <= sizeof(cut)) {
+        if (cut[0])
+          strcat(cut, ",");
+        strcat(cut, accounts[i]);
+      }
       MyFree(rows);
     }
 
@@ -855,7 +917,10 @@ void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
     }
   }
 
-  sendcmdto_one(&me, CMD_METADATA, link, ". %lu", seq);
+  if (cut[0])
+    sendcmdto_one(&me, CMD_METADATA, link, ". %lu %s", seq, cut);
+  else
+    sendcmdto_one(&me, CMD_METADATA, link, ". %lu", seq);
 
   /* Review b4: the CLEAR floor converts only stale rows that reach this
    * server, and pulls flow one way -- a peer pulling an account we
@@ -1369,62 +1434,43 @@ void mdsync_on_pull_end(struct Client *link, unsigned long seq)
 }
 
 /* ------------------------------------------------------------------ */
-/* M9: servers reached only through a legacy server                    */
+/* M1: a cut answer is resumed                                         */
 /* ------------------------------------------------------------------ */
 
-/** How many servers mdsync_legacy_path_notice() names. */
-#define MDSYNC_LEGACY_NAMED 5
-
-struct mdsync_legacy_walk {
-  unsigned int n;            /**< servers behind a legacy one */
-  char names[MDSYNC_LEGACY_NAMED * (2 * HOSTLEN + 10)];
-};
-
-/** Count @a s and the servers behind it, @a via being the legacy server
- * nearest us on the path to @a s (NULL: none so far). */
-static void mdsync_legacy_walk(struct Client *s, struct Client *via,
-                               struct mdsync_legacy_walk *w)
+void mdsync_on_pull_cut(struct Client *link, char *accounts,
+                        const char *resume)
 {
-  struct DLink *lp;
+  char *names[16];
+  char *p, *start;
+  int n = 0, i;
 
-  if (via && !IsService(s)) {
-    if (w->n < MDSYNC_LEGACY_NAMED) {
-      size_t len = strlen(w->names);
+  if (!link || !accounts || !accounts[0] || !IsIRCv3Aware(link))
+    return;
+  if (resume) {
+    size_t len = strlen(resume);
 
-      ircd_snprintf(0, w->names + len, sizeof(w->names) - len,
-                    "%s%s (via %s)", len ? ", " : "", cli_name(s),
-                    cli_name(via));
-    }
-    w->n++;
+    if (len >= 160)
+      return;
+    for (i = 0; i < (int)len; i++)
+      if ((unsigned char)resume[i] < 0x21 || (unsigned char)resume[i] > 0x7e)
+        return;
   }
-  if (!via && !IsIRCv3Aware(s))
-    via = s;
-  for (lp = cli_serv(s)->down; lp; lp = lp->next)
-    mdsync_legacy_walk(lp->value.cptr, via, w);
-}
+  for (p = start = accounts;; p++) {
+    if (*p == ',' || *p == '\0') {
+      int end = (*p == '\0');
 
-void mdsync_legacy_path_notice(struct Client *sptr)
-{
-  struct mdsync_legacy_walk w;
-  struct Client *up, *via = NULL;
-
-  if (!sptr || !IsServer(sptr) || !cli_serv(sptr))
+      if (p == start || p - start > ACCOUNTLEN || n >= 16)
+        return;
+      *p = '\0';
+      names[n++] = start;
+      if (end)
+        break;
+      start = p + 1;
+    }
+  }
+  if (resume && n != 1)
     return;
-  for (up = cli_serv(sptr)->up; up && !IsMe(up); up = cli_serv(up)->up)
-    if (!IsIRCv3Aware(up))
-      via = up;      /* the last one found is the nearest us */
-  memset(&w, 0, sizeof(w));
-  mdsync_legacy_walk(sptr, via, &w);
-  if (!w.n)
-    return;
-  sendto_opmask_butone(0, SNO_NETWORK,
-                       "Metadata: %u server%s reach%s this one only "
-                       "through a legacy server: %s%s. A fork server "
-                       "among them gets no metadata from this side.",
-                       w.n, w.n == 1 ? "" : "s", w.n == 1 ? "es" : "",
-                       w.names, w.n > MDSYNC_LEGACY_NAMED ? ", ..." : "");
-  log_write(LS_SYSTEM, L_WARNING, 0,
-            "metadata: %u server(s) reach this one only through a legacy "
-            "server: %s%s", w.n, w.names,
-            w.n > MDSYNC_LEGACY_NAMED ? ", ..." : "");
+  for (i = 0; i < n; i++)
+    sendcmdto_one(&me, CMD_METADATA, link, "? 0 R %s +%s", names[i],
+                  resume ? resume : "");
 }
