@@ -793,27 +793,10 @@ extern int history_redact_watermark_set(uint64_t ms);
  * @param[in] target Channel or nick to scope the query.
  * @param[in,out] messages Message list to augment with context.
  *                Context messages are spliced in with is_context=1.
- * Bounded (H10): at most HISTORY_CTX_PER_PARENT children of a row other
- * than REDACTs are read (reactions and replies alike; a row's reactions
- * past them are not shown), and HISTORY_CTX_BUDGET such reads in all.
- * Every REDACT is read, and so is every child an older build indexed
- * untyped, for a REDACT alone past either bound.
  * @return Number of context messages added.
  */
 extern int history_attach_context(const char *target,
                                   struct HistoryMessage *messages);
-
-/** The most children other than REDACTs history_attach_context reads for
- * one row, and in all for one list. */
-#define HISTORY_CTX_PER_PARENT 100
-#define HISTORY_CTX_BUDGET     2000
-
-/** history_attach_context with its own bounds: @a per_parent children of a
- * row other than REDACTs, @a budget such reads in all (a children request
- * reads no more than it may send). */
-extern int history_attach_context_max(const char *target,
-                                      struct HistoryMessage *messages,
-                                      int per_parent, int budget);
 
 /** Check if history subsystem is initialized and available.
  * @return 1 if available, 0 if not.
