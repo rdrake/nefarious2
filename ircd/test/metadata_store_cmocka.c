@@ -857,6 +857,26 @@ static void a_newer_channel_row_wins(void **state)
   drop_chan(c);
 }
 
+/* M4: a channel's floor goes up, never down, and says whether it rose
+ * (the relay is decided by it). */
+static void a_channel_floor_says_when_it_rose(void **state)
+{
+  struct Channel *c = new_chan("#floor", 0);
+  struct md_stamp a = { ago(100), 0, 7 }, b = { ago(50), 0, 7 }, got;
+
+  (void)state;
+  assert_int_equal(metadata_channel_floor_get(c, &got), 0);
+  assert_int_equal(metadata_channel_floor_raise(c, &a), 1);
+  assert_int_equal(metadata_channel_floor_raise(c, &a), 0);
+  assert_int_equal(metadata_channel_floor_raise(c, &b), 1);
+  assert_int_equal(metadata_channel_floor_raise(c, &a), 0);   /* never down */
+  assert_int_equal(metadata_channel_floor_get(c, &got), 1);
+  assert_int_equal(md_stamp_cmp(&got, &b), 0);
+  assert_int_equal(metadata_account_floor_raise("ivy", &a), 1);
+  assert_int_equal(metadata_account_floor_raise("ivy", &a), 0);
+  drop_chan(c);
+}
+
 static void a_channel_tombstone_blocks_an_older_row(void **state)
 {
   struct Channel *c = new_chan("#tomb", 0);
@@ -1752,6 +1772,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(the_notes_kept_are_bounded_by_the_connections_cap_now, setup, teardown),
     cmocka_unit_test_setup_teardown(each_holders_ceiling_is_four_times_its_cap_never_under_80, setup, teardown),
     cmocka_unit_test_setup_teardown(a_newer_channel_row_wins, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_channel_floor_says_when_it_rose, setup, teardown),
     cmocka_unit_test_setup_teardown(a_channel_tombstone_blocks_an_older_row, setup, teardown),
     cmocka_unit_test_setup_teardown(an_unstamped_channel_row_loses, setup, teardown),
     cmocka_unit_test_setup_teardown(a_registered_channel_stores_the_rows_stamp, setup, teardown),
@@ -1802,6 +1823,7 @@ int bounce_umode_flag_synced(int flag) { never("bounce_umode_flag_synced"); }
 const char *get_visibility_str(struct MetadataEntry *entry) { never("get_visibility_str"); }
 void mdsync_on_attach(struct Client *cptr, const char *account) { never("mdsync_on_attach"); }
 void metadata_emit_versioned(struct Client *src, struct Client *one, struct Client *butone, const char *account, const char *key, const struct md_version *v) { never("metadata_emit_versioned"); }
+void mdsync_floor_send(struct Client *one, char sigil, const char *target, const struct md_stamp *st) { (void)one; (void)sigil; (void)target; (void)st; }
 void metadata_notify_subscribers_butone(const char *target, const char *key, const char *value, int visibility, struct Client *butone) { never("metadata_notify_subscribers_butone"); }
 void metadata_notify_subscribers_change(const char *target, const char *key, const char *value, int visibility, int old_visibility, struct Client *butone) { never("metadata_notify_subscribers_change"); }
 void send_batch_end(struct Client *to) { never("send_batch_end"); }
