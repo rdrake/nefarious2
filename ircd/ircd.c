@@ -790,6 +790,7 @@ static void presence_alive_callback(struct Event* ev)
   (void)ev;
   presence_alive_tick();
   history_recv_alive_tick();   /* the receive windows' own (W5 Task 9) */
+  chathistory_absences_flush();   /* absences a write failed for (H1) */
 }
 
 /** Compute the effective interval for the history_purge_timer.
@@ -1360,6 +1361,7 @@ int main(int argc, char **argv) {
      * build that keeps them was running.  Nothing opens again until the
      * first storage peer's burst has ended. */
     history_recv_boot();
+    chathistory_boot_absences();
   }
 #endif
 
