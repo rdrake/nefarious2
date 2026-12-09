@@ -1,0 +1,907 @@
+================================================================
+#333 chathistory: each sender's CH B and CH WB pieces go to its own row
+head: fix/ch-chunk-key-responder 6e282f9e5878b1c63194a90f045f26f64a422fc3
+
+--- review by MrLenin [COMMENTED] 2026-12-09T21:47:06Z on commit 6e282f9e5878b1c63194a90f045f26f64a422fc3
+
+Reviewed at 6e282f9e on top of b51f53a8 (two commits). On its own it builds without warnings and every CMocka suite passes; merged onto the current tip (27f4bcf3) it builds and passes too. What follows comes from reading the code, except the two merges in the merge note, which I built; nothing was run on a live server. Line numbers are in this PR's tree.
+
+Ready. It closes H3 and I found no bug in the new code. With two stores answering one reqid with the same long row, each first line files its own entry under `<reqid>:<msgid>:<responder numeric>` (`chunk_key_for`, `ircd/m_chathistory.c:3844`, called at `:9433`), a continuation finds only its own sender's entry (`:9436`), and the request's end still frees every responder's entries, because `hm_chunk_of_request` reads only the reqid prefix (`chathistory_merge.c:1038-1050`). `sptr` is the right discriminator: the responder sends every piece as `&me`, a middle hop re-emits with the original source (`forward_fed_reply`, `:8511-8542`, since 3e00825a, so a hop one release older keeps it too), and two stores behind one hub share the link but not `sptr`. `CH WB` is fixed the same way (`:9837`) and there is no wire change.
+
+**Merge note:** the new test file `ircd/test/chathistory_chunk_cmocka.c` breaks the test build when #335 or #336 is merged with this PR, although both merge cleanly as text. I merged each pair and built it.
+
+- With #335: the file stubs `history_redact_watermark_set(uint64_t)` and `history_redact_watermark_get(void)` (`ircd/test/chathistory_chunk_cmocka.c:571`, `:613`). #335 changes both prototypes in `include/history.h` to take the store's name, and the file includes `../m_chathistory.c`, so the two stubs fail to compile with "conflicting types". Fix: give the two stubs #335's signatures, and add a stub for `history_redact_watermark_touch` if the linker asks for one.
+- With #336: the suite fails to link, because `free_fed_request` then calls `replay_fed_slot_freed` and this file has no stub for it. Fix: the one-line stub that #336 adds to `chathistory_search_job_cmocka.c`.
+
+The fix-up belongs in whichever PR of a pair lands second. #338, #339 and #343 sit on this PR and carry the same file, so this one should land first, and those three meet the same two breaks.
+
+**Minor:**
+
+- Plausible, not confirmed (it needs a misbehaving peer): an over-long msgid or target cuts the sender off the key. `chunk_key[128]` (`m_chathistory.c:9375`) and `chunk_key[CHANNELLEN + HISTORY_MSGID_LEN + 8]` (`:9790`) are sized for legal fields, `parv[3]` / `parv[2]` are not length-checked before `chunk_key_for` (`:9433`, `:9837`), and `ircd_snprintf` truncates from the right. A msgid of about 100 bytes or more (or a target past 200) then loses the `:<yxx>` suffix and two senders share a key again. A fork store cannot hold such a row (`HISTORY_MSGID_LEN` is 64). If wanted: drop a first line whose msgid is `>= HISTORY_MSGID_LEN` (for WB, also one whose target is `> CHANNELLEN`).
+- The two-copy test cases feed one msgid at two different milliseconds. The second commit makes `b_line` stamp each store's copy with its own millisecond (`chathistory_chunk_cmocka.c:192-196`) so that the cases still see two rows once H5 (#339) collapses copies. Stores do not re-stamp (one event time per message), so the realistic input, two copies with the same time, is no longer what the suite feeds. That is harmless at this head, but the assertions now depend on #339 treating copies with the same msgid and different times as distinct. If H5 ends up collapsing by msgid alone, these cases need another way to look at both copies.
+- Test gaps: the WB case uses two forwarders behind one link, a shape the sender never produces (a write-forward goes only to a directly linked store, `forward_history_write` at `:4290`, and is not relayed); a case with two direct links would match the real path. Also missing, both small: a 15-byte account and a 200-byte target through a chunked row (the other two `sizeof - 1` fixes), and two responders behind one link that is cleaned up mid-row.
+
+**Not this PR:**
+
+- The same `sizeof - 1` copy remains elsewhere in the file: `add_fed_redact` at `:5280-5289`, the REDACT lookup context at `:7136`, and several `req->target` copies.
+- With the sender in the key, a store's unfinished entries could be freed when that store, and not only the link, leaves. Today they wait for the request's end. That belongs with H6 (#338).
+
+
+================================================================
+#334 chathistory: a store's absences survive a restart
+head: fix/ch-absences-survive-restart 09a8e3c07fd053ee55f5f1779693582426c10e69
+
+--- review by MrLenin [COMMENTED] 2026-12-09T21:47:09Z on commit 09a8e3c07fd053ee55f5f1779693582426c10e69
+
+Reviewed at 09a8e3c0 on top of b51f53a8. On its own it builds without warnings and every CMocka suite passes; merged onto the current tip (27f4bcf3) it builds and passes too. The findings below come from reading the code; nothing was run on a live server. Line numbers are in this PR's tree.
+
+Ready with fixes. The brief's scenario is closed and I found no defect in the normal path (SQUIT, clean or crashed restart, relink). Traced with stores A, B and C: C's split is written at once as a not-linked row with an open interval (`clear_server_ad` into `absence_open`, `m_chathistory.c:4784`); at A's boot C comes back open and B, linked at shutdown, is away from the last heartbeat; a page on A over C's span meets C's open interval and fans out, partial, which is the step that failed before. A crash between writes holds up by reading: each store is one row and one put, the SQUIT write precedes any later heartbeat in the same WAL, and a failed SQUIT write holds the heartbeat (`ircd.c:797`, `history.c:3782`). There is no wire change, the key is folded with `db_casefold_bytes`, and a build one release older on the same store neither reads nor deletes the rows. The fixes below are in failure paths and in what an operator can see.
+
+1. **A store that returns during a partial boot read keeps its stored absence open.**
+   `ircd/m_chathistory.c:1824-1841` (`absence_read`, the interval loop), with `:1796-1797`. On the read-again after a partial boot read, the loop adds each stored interval as stored. It does not look at `sa->back_unread`; only the `linked` branch below it (`:1847-1856`) does.
+   - On disk for C: not linked, `[T0, 0, T0]` (C split before the restart).
+   - Boot at T0+1000. The read fails part-way and C's row is not read.
+   - T0+1100: C's `CH A S`. `absence_close` creates the entry with `linked = T0+1100` and `back_unread = T0+1100`. There is nothing to close and nothing is written.
+   - T0+1200: the minute flush reads whole. `absence_add(sa->a, T0, 0, T0)` adds the interval open, and the flush stores `linked = T0+1100` beside an open `[T0, 0)`.
+
+   C is linked and caught up but counts as away: `store_away_now()` is true and every page that meets `[T0, now]` is answered partial, until C's next `CH A S` or until the stale limit forgets the interval. After that no interval covers `[T0, T0+1100]`, which is H1's failure for that store. Fix: in the loop, when `booted && sa->back_unread && en == 0`, close the interval at `max(sa->back_unread, st)`. No test covers a not-linked row with an open interval on this path (`a_partial_boot_read_is_read_again` uses a closed one and a linked one).
+
+2. **This server's own downtime counts against a store that was already away.**
+   `ircd/m_chathistory.c:1840` (the stored `known` is kept), `:1652-1659` (`absence_forget`), `:1785`. The commit message says a store linked when this server went down is not forgotten for the time it was down. That covers only the interval the boot opens for a store that was linked (`known = boot`, `:1858`). An interval already open on disk keeps `known` at its SQUIT time.
+   - `STALE_AFTER` is 14 days. C splits at T. A stops at T+1h and starts again at T+15d. C rejoined the network at T+2h.
+   - Boot reads `[T, 0, T]`. C's `CH A S` reaches `absence_close`, `absence_forget` sees 15 days and drops the interval. C gets no closed interval.
+   - B, linked when A stopped, gets `[T+1h, relink]`.
+
+   Pages on A over `[T, T+1h]` (A up, C split, A's windows cover it) are answered locally and complete, and C's rows of that hour are never fetched. With A down 13 days the same split closes correctly as `[T, T+13d]`. The fix depends on the `STALE_AFTER` question below. Within the current rule: at boot move each open interval's `known` forward by the downtime (`boot - alive`), so the limit counts only time this server was up. Setting it to `boot` outright is simpler, but then a store that never returns is never forgotten if this server restarts more often than the limit.
+
+3. **A row that does not decode is skipped without a log line.**
+   `ircd/history.c:3973-3978`. A value with any flag bit other than 1 or 2, or a length that does not divide, is `continue`d: no log, no "unread" state. The store then has no record and brings no absence. This is also what this build does with a row written by a later build that adds a flag bit: it ignores the row, and overwrites it at that store's next change (`absences_save`), or leaves it for ever if the store is never seen. A read error is treated conservatively (every store away); a bad row gets the opposite treatment. Suggested: log the name once, and hand the store to the callback as "linked, since unknown" (the reading `:3990-3991` already has for a bad link time), so it is away from the heartbeat.
+
+4. **The persisted table cannot be seen.**
+   No line is logged at boot saying what was read and which stores are taken as away from when. STATS A (`chathistory_report_ads`) lists only linked servers by numeric, so a store that is away, the one case that matters, is not shown. Before this PR a restart cleared the table. Now an open absence for a retired or renamed store survives restarts and marks pages partial for `STALE_AFTER`, with nothing to tell an operator which name causes it. Suggested: one `L_INFO` at boot (rows read, stores away and since when) and a STATS line per entry.
+
+**Minor:**
+
+- A reader for a row format that never shipped: `ircd/history.c:3894-3897`, `:3966-3988`, and the test block "old.net" in `ircd/test/history_view_cmocka.c`. The 16-byte pair form and the `RECV_ABSENCE_TRIPLES` bit exist only for an earlier, unreleased revision of this PR, as the description says. That is a fallback for an older build, which the ground rules exclude. Drop the pair reader and its test, and make the first byte a plain format version.
+- A closed and an open interval with the same start: the open one is lost at boot (`ircd/m_chathistory.c:1832-1838`; the description acknowledges it). Take a row with `[S, S]` and `[S, 0)`: SQUIT, relink and SQUIT within one second, or a clock step. At boot the second matches the first by start, `en == 0` changes nothing, and `:1863-1864` rewrites the row without the open interval, so the store is no longer away. At boot the table is empty before the row, so both can simply be added; match by start only when `booted`.
+- A heartbeat later than the boot is replaced by the boot time (`ircd/m_chathistory.c:1843-1846`): `since = max(alive, linked)`, then a `since > boot` becomes `boot`. The heartbeat is `max(HLC, wall)` in ms. If the clock was stepped back across the restart, or the HLC led the wall clock by more than the downtime, the absence starts at the boot and the downtime itself is not covered. Everywhere else the PR errs toward covering more; falling back to `linked` when `alive > boot` would do that here.
+- Failure logs repeat each minute: `ircd/history.c:3929-3933` (one `L_WARNING` per unsaved store per minute), `:3949-3954` and `:3998-4004` (`L_CRIT` per minute while the read fails, still saying "until the stale-data limit" after it has passed). Other store failures in this file log once per streak.
+- Stale comments: the format comment at `history.c:3617-3625` still describes pairs and omits `known` and the link time; "the table lives in memory" remains at `m_chathistory.c:1957-1963`, `include/history.h:426-427` and `history.c:3608`.
+- Tests missing: the cases of findings 1 and 2; a row that does not decode (unknown flag bit, bad length); `history_recv_boot` followed by `history_recv_absences_each` (the boot walk must leave the rows alone). The glue is not exercised anywhere: `clear_server_ad` and `ms_chathistory` into the table, the boot order in `ircd.c`, the minute flush with the hold, the shutdown flush. The brief's bed scenario (three stores: split C, restart A, link B, link C, page on A) is not reported as run. `a_store_back_past_the_limit_has_no_absence` and `a_forgotten_store_goes_from_the_disk` pin the `STALE_AFTER` behaviour that is still open.
+
+**Open, not decided yet:**
+
+- **A store with no row.** The PR chose no absence. That costs at the restart that installs this build (no rows exist yet, so a store split away at that moment is lost exactly as H1 describes, once per server), when a row is lost (finding 3, a rename), and for a first-seen store whose "linked" write had not succeeded before a crash. It costs nothing for a brand-new server with an empty store, or for this server's own downtime, which the rows of the stores linked at shutdown cover. The other options:
+  - The brief's alternative, a closed `[horizon, first seen]` for every unknown store: every page with rows that starts before the first sighting fans out until retention passes it (7 days by default, for ever with retention 0). That happens on every server at the upgrade, and again on every server each time a new store joins.
+  - A middle: seed only at the first boot of this build (no absence rows, `recv_peer` mark present, one marker row). One retention period of extra fan-out per server, once. It covers the upgrade restart only.
+  - No code: upgrade each server only while every store is linked. That relies on operators.
+- **A store back after `STALE_AFTER`** (the question in the comment on this PR, which recommends (a)).
+  - (a) Accept and document. This PR makes the forgetting durable (the row is deleted) and also ends the partial-read mode at the limit.
+  - (b) The returning store says when it was last linked. A wire addition, receiver-first; an older middle hop relays only `%d%s` and drops it.
+  - (c) Now possible without a wire change: keep the forgotten interval on disk but dormant (not away, no fan-out), and close it at the return. 24 bytes per absent store; after a return, fan-out over the whole span until retention passes it. It fetches rows that the stale-return design may want treated as stale, so it depends on that design.
+
+  Finding 2's fix waits on this. #335 meets the same limit from the other side: it ages its per-store watermark by `STALE_AFTER` because another store may have taken the name by then, where this PR says a name is the store. Those are two records of the same fact, with no clash in code.
+- **The partial-read machinery.** About 120 lines (`absences_unread`, `back_unread`, the merge) guard one failure: an iterator error over a handful of tiny rows at boot. It has one confirmed bug (finding 1) and three residual gaps listed in the description. The alternative is to stay in "every store away, nothing written" until the next restart, with no merge. Cost: a longer conservative period after a rare read error.
+- **Retiring a store by hand.** A name-keyed persistent row makes an oper command to forget a store possible. Without one, a retired or renamed store marks pages partial for `STALE_AFTER` on every server, across restarts; with `CHATHISTORY_RETENTION 0` the trimmed floor never moves, so the rows of retired names stay for ever (about 100 bytes each).
+
+Your view on any of these is welcome.
+
+**Description:** the first "Known limits" bullet says a build before this change rewrites the absence rows as pairs. b51f53a8 has no code that touches these rows: its only walk of `recv_windows` skips keys that start with NUL (b51f53a8 `history.c:4265`). The bullet can only describe the earlier revision of this PR. What a downgrade and a second upgrade do, by my reading: the rows are frozen while the older build runs; a "linked" row reopens at the older build's last heartbeat, so a split that began during the downgraded run is not recorded (the old behaviour); an open row whose store came back meanwhile closes at that store's next `CH A S`, wider than true. Nothing is corrupted.
+
+**Not this PR:** a store whose ad is lost on relink (H8, #337) now stays "away" on a restarted server for `STALE_AFTER`. That is correct, since it cannot be asked, and newly visible.
+
+
+================================================================
+#335 chathistory: each store keeps its own REDACT catch-up watermark
+head: fix/ch-redact-watermark-per-store 41da5632ef2e7bb33b29ea00650481645d85bad8
+
+--- review by MrLenin [COMMENTED] 2026-12-09T21:47:11Z on commit 41da5632ef2e7bb33b29ea00650481645d85bad8
+
+Reviewed at 41da5632 on top of b51f53a8. On its own it builds without warnings and every CMocka suite passes; merged onto the current tip (27f4bcf3) it builds and passes too. The findings below come from reading the code, except the merge in the merge note, which I built; nothing was run on a live server. Line numbers are in this PR's tree.
+
+Ready with fixes. It closes H4 by my trace and I found no bug in the new code. C leaves at t1 and `clear_server_ad` restamps C's row with the same mark (`m_chathistory.c:4465`, `history.c:4549`); B's catch-up reads and writes B's row only (`:5495`, `:5377`); C's return reads C's own row, so C is asked from its last complete catch-up minus 60 s, or from 0 if it was away past the limit. Both are at or before t1, so every REDACT C took while away is in range. The same holds when this server restarts while C is away (the marks are on disk), for a store never seen (asked from 0), and for continuing rounds and the retry timer. There is no wire change (`CH Q * D <since>` already took any `since`), and a rollback is safe: an older build skips the per-store rows and reads its old global row.
+
+**Merge note:** this PR breaks the test build when merged with #333, although the two merge cleanly as text. I merged them and built it. #333's new test file stubs `history_redact_watermark_get(void)` and `history_redact_watermark_set(uint64_t)` (in #333's tree, `ircd/test/chathistory_chunk_cmocka.c:613` and `:571`); this PR changes both prototypes (`include/history.h:792-793`), so the two stubs fail to compile with "conflicting types". #338, #339 and #343 carry the same file. Fix, in whichever lands second: give the two stubs this PR's signatures, and add a stub for `history_redact_watermark_touch` if the linker asks for one.
+
+1. **Nothing tests the call sites, or a scan with real rows.**
+   The one new case (`ircd/test/history_view_cmocka.c:778`) exercises the storage API only. The H4 scenario itself (B's round completes; C's next kick asks from C's mark, not B's) lives in `redact_catchup_kick`, `start_redact_catchup`, `complete_redact_catchup` and `clear_server_ad`, and every suite that includes `m_chathistory.c` stubs the watermark calls with `never()`. The description lists this, and the scan, as not yet tested.
+   The scan assertion at `:797` (0 rows after two marks are written) does not test the scan change: the old code also returned 0 there, because `rdx_val_parse` rejects a mark's value (no NUL in it) and the loop continues.
+   Wanted: a CMocka case on `m_chathistory.c` with two stores (the `chathistory_absence_cmocka` build fits) that asserts the `since` each `CH Q * D` carries and which name each `set` and `touch` gets, including "left before its burst ended: no touch"; and in `history_view_cmocka`, real index rows written before the marks, scanned from 0 and from a middle time. H4 also asks for a three-store bed run, and none is reported.
+   The case that exists is correct as far as it goes: each assertion matches the code (fold by case, survive a reopen, age out after the limit, restamp judged at `back`, the on-the-limit boundary), and it would not compile against the base, so it does pin the new API.
+
+2. **Each store's first catch-up after the upgrade reads that store's whole index.**
+   The old global mark is never read, so on an upgraded server every store starts from 0: 200 rows a round, 8 rounds, then again 30 s later. REDACTs this server had missed are applied then and shown to the channel's local members, so users may see old messages redacted at the first link after the upgrade. Rows already applied are skipped at one or two point reads each. The commit message says the index is read whole once, in bounded rounds; it does not say what users see. I have no fix to ask for here; the cost of a whole-index read on a large index is not measured.
+
+**Minor:**
+
+- The old global mark's row stays in the CF for good. Nothing reads or deletes it, and the scan breaks at it (`history.c:4477`). It is harmless, and it keeps a rollback working: the older build finds its mark, older than reality, and re-reads more. Mentioned so that it stays by decision and not by oversight.
+
+**Open, not decided yet:**
+
+- **Whether a mark older than `STALE_AFTER` is distrusted.** The distrust, the restamp at SQUIT (`history_redact_watermark_touch`) and `back_at` exist only to guard against a different store taking a retired name. The rule does not rest on a store never being away longer than the limit: past the limit it fetches more, not less.
+  - Keep it: a reused name gets a full catch-up, but only when the name was away longer than the limit; inside the limit it still inherits the mark. Costs: a point read and a write per departing store in the exit path; after any restart or crash of this server, every store linked longer than the limit is read whole once (nothing restamps at shutdown, because the store closes first, as the commit message says); three moving parts for one edge.
+  - Drop it: marks never age. Simpler, no write at SQUIT, no whole-index reads after a restart. A reused name always inherits the mark, which only matters if the new holder brings REDACTs older than the mark.
+  - Bind the mark to something that identifies the store (H1 mentions an incarnation stamp). Exact, but it needs that identity first.
+- **Where a long-linked store is asked from.** The mark never moves while a store stays linked, so a store linked for months and then split for a minute is asked from its link time, not from when it left. That is correct and bounded, but it re-reads rows received live. H4's other option, "ask each store from its own absence start", gives a tighter start and becomes possible with #334's persisted absences. Cost: it leans on #334, and on this server having received everything the store indexed while linked.
+- **Two records of how long a name has been away.** #334 persists an absence row per store name, with the store's linked state, in `recv_windows`; this PR persists a set time restamped at leave in the redact index. Both forget by `STALE_AFTER`. If both land, the watermark's age could be read from #334's record, which would remove the restamp and `back_at`. I see no conflict in behaviour between the two as they are.
+
+Your view on any of these is welcome.
+
+**Description:** the body's "Not in this PR" says a server that reuses a retired store's name inherits its mark. The commit message and the code say a mark older than `STALE_AFTER` is not trusted. Both are true only together: inside the limit a reused name inherits the mark, past it the name starts from 0. The body should say so.
+
+**Not this PR:** the mark is this server's clock at the round's start, and rows a store learns late with old event times (from its own catch-up with a third store) fall below it. The global mark had both properties.
+
+
+================================================================
+#336 chathistory: a bouncer catch-up leg leaves the reserve slots to pages
+head: fix/ch-catchup-reserve-slots 315073e7dcdf437a937512f737534fe48c14cd35
+
+--- review by MrLenin [COMMENTED] 2026-12-09T21:47:13Z on commit 315073e7dcdf437a937512f737534fe48c14cd35
+
+Reviewed at 315073e7 on top of b51f53a8. On its own it builds without warnings and every CMocka suite passes; merged onto the current tip (27f4bcf3) it builds and passes too. The findings below come from reading the code, except finding 1 and the merge note, which I ran; nothing was run on a live server. Line numbers are in this PR's tree.
+
+Ready with fixes. It closes H7 for on-demand pages on a server with a store. In the reconnect storm, legs take slots until 16 are free; the next leg is refused, because a store covers the page and no slot past the reserve is open (`m_chathistory.c:6583-6590`), and it waits; a user's own page calls `start_fed_query` without the flag and takes one of the 16. Legs alone can never bring the free slots below 16. I found no crash, leak or stuck catch-up: a slot is always given back, at the latest `CHATHISTORY_TIMEOUT` after its request started; wait entries hold no pointer and a stale one is freed at the next pass; the re-arm inside the expiry (`replay.c:922-927`) cannot spin. On the bouncer side the wait state is on the Connection (per device), and the hold drops it before `close_connection`, so the timer never continues a catch-up into a held ghost. There is no wire change. The fixes are about the legs that wait.
+
+**Merge note:** this PR breaks the test build when merged with #333, although the two merge cleanly as text. I merged them and built it: #333's new `chathistory_chunk_cmocka` suite fails to link, because it includes `m_chathistory.c`, `free_fed_request` now calls `replay_fed_slot_freed` (`m_chathistory.c:5784`), and the test file has no stub for it. The fix is the one-line stub this PR adds to `chathistory_search_job_cmocka.c`, in whichever of the two lands second. #338, #339 and #343 sit on #333 and carry the same file.
+
+1. **The reserve rule itself has no test.**
+   Nothing calls the real `chathistory_replay_leg` or `start_fed_query_ex`. I changed `fed_start_keep_reserve = 1` to 0 (`m_chathistory.c:7596`) and ran the suites: all 129 still pass. The description says the stub cannot check the allocator. `replay_slot_cmocka` does pin the queue and its timer, and `test_rcv_catchup_leg_slot` the pure rule. Wanted: a suite over `m_chathistory.c` in which 48 busy slots give DEFERRED and take no slot, free = 17 gives PENDING, a page at free = 16 gets a slot, a children-only leg is not held, and past the deadline nothing is asked.
+
+2. **A wait can never be met by a slot that a timeout frees.**
+   `chathistory_recv.c:255-256`, `m_chathistory.c:7593`, `replay.c:833`, `replay.c:893`. The wait deadline is `CurrentTime + CHATHISTORY_TIMEOUT` (`replay.c:833`), and a request's timer is `TT_RELATIVE CHATHISTORY_TIMEOUT` (`m_chathistory.c:6692`). `rcv_catchup_leg_slot` returns LOCAL whenever `now >= deadline`, before it looks at `held` (the suite asserts it, `chathistory_recv_cmocka.c:564`). Take the case H7 names, a store that is linked but silent, or that left mid-request (H6):
+   - Second 1000: 48 catch-up legs take the 48 non-reserve slots. Their timers expire at 1005.
+   - Second 1000: catch-up 49 is refused and waits, deadline 1005.
+   - Second 1005, `timer_run`: the 48 requests time out and free their slots. The slot timer then runs: `CurrentTime < rs->slot_deadline` is false (`replay.c:893`), the leg is retried, `rcv_catchup_leg_slot(0, 1005, 1005)` is LOCAL (`m_chathistory.c:7593`), and nothing is asked, with 48 slots free.
+   - `slot_wait_done` sets `slot_gave_up` (`replay.c:862`), so every later leg of catch-up 49 that finds no slot goes local at once.
+
+   So when requests run to their timeout, a waiter can only be served by a request that started at least a second before it began to wait. The wait costs the user 5 s and gains nothing in the case the finding describes. The same root has a second form: a catch-up suspended behind the user's own on-demand page is released when a slot opens but cannot use it; if the page ends after the deadline, the leg goes local and `slot_gave_up` is set, with slots free (the description mentions only the lost queue place). Suggested fix: at or past the deadline, ask once if a slot past the reserve is open, and go local only if it is still held. That costs no more than a slot granted a second earlier, which the PR already accepts. The alternative is a wait bound longer than the request timeout. `test_rcv_catchup_leg_slot` and `a_timeout_turned_off_keeps_the_deadline` pin today's rule and would change with it.
+
+3. **The queue is not first-come: a first-try leg takes a freed slot ahead of every waiter.**
+   `m_chathistory.c:6585`, `m_chathistory.c:6232-6251`, `replay.c:986-993`. Admission is `chathistory_catchup_slot_open()` alone (`m_chathistory.c:6585`); it does not look at the wait queue. The description says this for new catch-ups. It also holds for the next leg of a catch-up whose request just completed, because `complete_fed_request` runs the completion callback before the request is freed (`m_chathistory.c:6238-6250`). With 16 slots free:
+   - Holder 1's reply: its next leg sees free = 16 (its own slot is not freed yet), is refused and queued at the tail. Then its slot frees: free = 17, and the slot timer is armed.
+   - Holder 2's reply, in the same read or the same `timer_run`: its next leg sees free = 17 and takes the slot directly. Its own slot frees: 17 again. Holders 3 to n do the same.
+   - The slot timer runs afterwards and has one slot for the head of the queue.
+
+   The catch-ups that got slots first keep them channel after channel, and later ones mostly run out their wait and go local. With finding 2, a silent store makes that near certain. The mechanism is confirmed by reading; how often it happens under load is not measured. Suggested fix: a first-try leg defers when waiters are queued (give `start_fed_query_ex`, or the pure rule, a "waiters queued" input), and the timer pass serves the head.
+
+4. **A leg that gives up is invisible: no counter, and with no local rows no line at all.**
+   `m_chathistory.c:7600-7607`, `m_chathistory.c:1783-1789`, `m_chathistory.c:7634-7637`, `replay.c:1118-1128`.
+   - STATS: `fed_count` counts a slot miss only for `fed_start_capacity_miss`. A leg kept out of the reserve sets `fed_start_held` instead, and a leg past its deadline never calls `start_fed_query_ex`. Neither is counted or logged. Before this PR a leg with no slot was a "slot miss". An operator asked "why was my catch-up short after the restart" has nothing to read, and a failure should be diagnosable without debug logs.
+   - Client: `chathistory_replay_leg` returns 0 when there are no local rows, whatever `partial` is (`:7634-7637`), so no batch and no partial tag is sent. That is the usual case for a channel this server received nothing of (an alias attaching on another server than its primary's). If every leg ends that way, the summary says "No missed messages" (`replay.c:1124-1127`).
+
+   This shape existed before for 64 busy slots. The PR makes it the designed outcome at 48 busy slots, and for every remaining leg once one wait ran out. Suggested fix: two STATS counters (legs deferred, legs that gave up); an empty partial batch for an unasked leg with no rows, as `replay_start_batch` sends for an on-demand page (`replay.c:1379-1409`), or at least a summary that does not claim "No missed messages" when `slot_gave_up` is set.
+
+5. **Other requests still take reserve slots; H7 names one of them and the description does not.**
+   `m_chathistory.c:5446-5458`, `m_chathistory.c:7272-7282`.
+   - The REDACT catch-up at a store's relink (`start_redact_catchup`) takes the first free slot with no reserve check. H7's "State" lists it. It is one per returning store, so after a restart with 12 other stores up to 12 of the 16 reserve slots go at the moment the reconnect storm starts. It already retries on a slot miss (`rdx_retry_arm`), so honouring the reserve is cheap. It is not in the description's "Not in this PR" list.
+   - The storeless alias replay (`autoreplay_next_channel`) takes any free slot, one per attaching alias. The description lists it as not done. On a server with no store `chathistory_replay_leg` returns -1 (`:7558`) and this chain is the only catch-up, so H7 is unchanged there, and every page on such a server needs a slot.
+
+**Minor:**
+
+- A leg that wants context only waits like a page leg (`m_chathistory.c:6586`, `m_chathistory.c:7600-7603`, `:7624`). `fed_start_held = server_count > 0` does not know why the leg federates. A `FED_WHY_CONTEXT` leg with a store linked waits up to the timeout, and after giving up is not even partial (`:7624`). The PR's own rule for the children request is "not worth a wait". Suggested: do not defer when `why == FED_WHY_CONTEXT`.
+- Not traced: all waiters of one deadline second are released in one timer pass (`replay.c:885-911`). Each released client runs `replay_continue` to its end or its sendQ pause inside the pass: one store read per remaining channel, then up to 200 PM pairs, with nothing asked. N clients that began waiting in the same second do that back to back in one main-loop iteration. The work per client is the same as before the PR; the PR lines the clients up on one second. A reconnect storm on a multi-server test network with a silent store, watching the loop lag at the deadline second, would settle it. A per-pass budget would need the re-arm to be `CurrentTime + 1`, because a re-arm at `CurrentTime` from inside the expiry runs again within the same `timer_run`.
+- Queue cases missing from `replay_slot_cmocka`: two waiters and one slot (the order, and the kept list merged with entries queued during the pass); a catch-up suspended behind an on-demand page; a wait in the PM phase (`feature_bool` is stubbed to 0, so `rs->pm_cursor = tgt` at `replay.c:1056` never runs); a wait followed by a successful ask, then a second wait.
+
+**Open, not decided yet:**
+
+- **What a leg does at the deadline when a slot is open.** The PR goes local ("it has spent its time"). Asking costs up to one more timeout for that leg, the same as a slot granted just before the deadline. Going local costs finding 2.
+- **Whether admission is first-come.** It costs a queue check in the admission path. Without it the first catch-ups keep the slots (finding 3).
+- **Whether the REDACT catch-up and the storeless alias chain leave the reserve too** (finding 5). That depends on whether storeless fork servers exist in the end state, and on whether a relink's REDACT catch-up may wait behind pages.
+- **A total wait budget for the channel phase.** There is none, as the description says. A wait that gets its slot starts a fresh one for the next channel: up to (timeout wait + timeout request) per channel. A per-catch-up budget would bound it and would make more legs partial.
+- **What a client sees for an unasked leg with no local rows** (finding 4): an empty partial batch, a changed summary line, or nothing as today.
+
+Your view on any of these is welcome.
+
+**Description:** the first "Not in this PR" bullet says a silent alias or held-ghost exit and a `BX X` can still leak the replay state. The commit adds `replay_forget` on exactly those paths (`s_misc.c:484`, `:551`, `bouncer_session.c:15845`), and its message says so. The bullet also names a rebind: `rebind_ghost` (`bouncer_session.c:10465`, `:10522`) runs after the hold, which has already dropped the state. The body is the older text.
+
+**Not this PR:** a client's own page can still be starved by other clients' pages and TARGETS, which have no per-client cap, as before.
+
+
+================================================================
+#337 chathistory: a link gated at its burst gets the storage ads at the release
+head: fix/ch-ads-after-burst-gate a429917ba94ebb12b257998f95a54a76262a8f32
+
+--- review by MrLenin [COMMENTED] 2026-12-09T21:47:16Z on commit a429917ba94ebb12b257998f95a54a76262a8f32
+
+Reviewed at a429917b on top of b51f53a8. On its own it builds without warnings and every CMocka suite passes; merged onto the current tip (27f4bcf3) it builds and passes too. What follows comes from reading the code; nothing was run on a live server. Line numbers are in this PR's tree.
+
+Ready. It closes H8, and what is left is minor. I traced the brief's scenario (B is the hub, B's burst to A is gated, store C links to B): the relay still skips gated A, A's EB sends no ads while the gate is held (`m_endburst.c:138`, `:255`), and the release runs `chathistory_link_ready(A)` (`s_serv.c:735-739`), which sends B's own ad and C's on C's behalf (`m_chathistory.c:4506-4529`); on A, `ad_store_back` closes the absence for C and kicks the catch-up (`m_chathistory.c:9661-9666`). On each of the four orders of gate release and EB that the code allows (never gated; gated and released before the link's EB; the link's EB first and the release later; released inside the link's own EB handler), the ads go exactly once. A link that is never gated sees the same lines in the same order as before, except that a second EB sends nothing. No wire form changes, and a peer one release older works on either side of the link.
+
+**Merge note:** #338 (H6) builds the same idea a second time. It adds `req->store_left` and completes such a request at once, and it changes what a hop does with a query addressed to a store it no longer knows. This PR adds `rc->left` for the same catch-up, and gives as the reason for the watermark guard that "a hub that took the SQUIT first answers from its own index" (`m_chathistory.c:5380-5383`). That is true at this head (the `dest_numeric` fall-through at `:8651-8683`) and no longer true after #338. Merged as they are, both marks get set and it works. If the merge keeps only #338's mark, `rdx_catchup_out()` (`:5450`) must test it: otherwise a store that leaves and relinks before the old request is freed has its return suppressed by the kick (`:5535`), and the old request ends without a retry.
+
+**Minor:**
+
+- Other stores' channel ads relayed during a gate are still lost, with no effect today. `CH A F`, `CH A +` and `CH A -` relayed for another store go through `sendcmdto_serv_butone_v3` (`m_chathistory.c:9737`, `:9769`, `:9801`), and the reflood re-sends only `CH A S`. Nothing reads the per-store channel lists (`server_advertises_channel` and `has_channel_advertisement` have no caller), so nothing goes wrong until someone routes by them. This server's own channel ads are covered: the full `CH A F` goes in `chathistory_link_ready`.
+- Not traced: whether `history_enumerate_channels` is cheap enough to run from the 1 s gate tick on a large store. It is the same call as before, at a new call site.
+- Tests missing: the body of `chathistory_link_ready` (own ad only with `CHATHISTORY_STORE`; an owner reached through the new peer is skipped); `test_end_of_burst_relayed` could assert `nreflood == 0`; `redact_catchup_kick` itself returning early, and `clear_server_ad` setting the mark (only the helpers are driven); and the bed scenario the brief asked for (hold a gate, link a third store, check STATS and a page on the gated server).
+
+**Open, not decided yet:**
+
+- **When this server's own ad goes to a gated link.** Before, `ms_end_of_burst` sent this server's own `CH A S` at the link's EB whether or not the burst to that link was gated. The peer marked it `eob_pending`, but `has_chathistory_advertisement()` (`m_chathistory.c:4360`) ignores that flag, so the peer could already address pages to this store. Now a gated link hears nothing until the release, up to `BOUNCE_LEGACY_GATE_SECS` (30 s) later. In that window its pages do not ask this store: they are partial if it holds an open absence for this store, and silently short if it never knew it (the H1 case). The description's mixed-version note mentions the shift only for an old hub. The options:
+  - As built: only at the release. One send, and up to 30 s in which the peer does not ask this store.
+  - At the EB as before, and again at the release. Two sends; the peer can ask during the gate; it treats the second as a return, which the catch-up de-duplication added here covers.
+
+  If it stays as built, the description should say so.
+- **The mixed-version note.** The description marks it "accepted"; I have not accepted it yet. By my trace the new timing does not widen the gap of a hub one release older: the new store's ad now reaches that hub after the store's EB, and that EB is what releases the hub's gates that waited on it, so the hub usually relays the ad live. The loss needs a third link gated at the old hub for another reason at that moment. I found no case made worse by the new timing. Whether that is acceptable for the one release of skew is still open.
+
+Your view on either is welcome.
+
+**Description:** the body is behind the head commit; the commit message is right. Its "Not in this PR" says:
+
+- "A repeated direct EB still sends the ads again". The head commit does the opposite (`m_endburst.c:141`, `:255`), and `test_end_of_burst_refloods_the_storage_ads` asserts it.
+- A store that relinks inside the request timeout gets its catch-up "from the retry, about 35 seconds late". With `left` (`m_chathistory.c:4463`, `:5450`) the return starts its own catch-up at once.
+- The catch-up suppression is not yet tested. `a_store_that_left_is_not_the_catch_up_out` covers part of it.
+
+Please refresh it before the merge, since the description is the record.
+
+**Not this PR:** the same loss exists for the multiline capability ad. `ms_multiline` relays a server's `ML <bytes> <lines>` with `sendcmdto_serv_butone_v3` (`ircd/m_batch.c:4190`), and `server_estab` sends the known servers' ML only at SERVER time (`s_serv.c:329-339`), never at the release. A server that links while another link is gated is then unknown as ML-capable to the gated side. The relay skip is confirmed by reading; the consequence is plausible, not confirmed. It is not H8, but it is the same mechanism and worth an issue of its own.
+
+
+================================================================
+#338 chathistory: a store that leaves while asked is counted off at once
+head: fix/ch-store-gone-counted-off 3b5b1aee311f1d4e90318d921ddefe7b5cdeab01
+
+--- review by MrLenin [COMMENTED] 2026-12-09T21:48:47Z on commit 3b5b1aee311f1d4e90318d921ddefe7b5cdeab01
+
+Reviewed at `3b5b1aee`. This PR sits on #333, and only its own commit (on top of `6e282f9e`) was reviewed. As posted it builds without warnings and every CMocka suite passes; merged onto the current tip (`27f4bcf3`) it builds and passes too. The findings below come from reading the code; nothing was run on a live server. Line numbers are in this PR's tree.
+
+Ready with fixes. H6 is closed. In the brief's scenario (the origin asks stores X and Y, X answers, Y leaves), each ask is recorded as it is sent (`fed_note_asked`, `m_chathistory.c:6851`, `:6861`); Y's SQUIT, or that of a hop toward Y, reaches `chathistory_fed_store_gone` through `clear_server_ad` (`ircd/s_misc.c:412`), which clears Y's bit, marks the page cut and truncated but not `timed_out`, and moves the request's timer to now; `timer_run()` completes the request in the same pass, and a bouncer catch-up leg gets PARTIAL without `REPLAY_TIMED_OUT` (`:7613-7616`), so `replay.c:1433` does not stop DM federation. I found no defect in the counting, the lifetimes or the exit path: all seven origin send sites record the ask and pick their stores with the predicate the count uses (`fed_store_at`, `:6429`), the counters move only when a bit goes from set to clear, `free_fed_request` is reached only from the timer's own ET_DESTROY (`:6391`), and the departure hook only flips fields and moves a timer, so nothing is sent from inside the exit. The sibling cases (EXACT, TARGETS, SEARCH, the auto-replay chain, the REDACT catch-up, a children-only request, a store behind a non-store hop) are closed as well.
+
+The fixes are small. The larger matter is that the PR changes the wire in three places where the brief said none, and that its description says the opposite of the code on all three. Both are below.
+
+**Merge note:** #333 goes first. #343 sits on this PR and depends on the timer move; nothing was found here that it would inherit as a defect. Three things to carry when this PR meets others of the set:
+- #339 drops a responder's declarations in the CH E handler (`hm_decl_drop_from`). After this PR a store counted off at its departure never reaches that handler, so its declarations stay until the request ends. `chathistory_fed_store_gone` should call `hm_decl_drop_from` too; whoever rebases one PR onto the other needs to add that. #339's new CMocka cases also feed replies under the bare reqid and set `servers_pending` by hand. On top of this PR those replies are refused until the cases use the `wire_id` / `fed_note_asked` helpers. The same goes for any other PR's case that feeds CH replies.
+- #337 adds its own mark (`rc->left`) for a REDACT catch-up whose store left, beside this PR's `store_left`. Merged as they are, both marks get set and it works. If the merge keeps only `store_left`, #337's `rdx_catchup_out()` has to test it. Otherwise a store that leaves and relinks before the old request is freed has its return suppressed, and the old request ends without a retry.
+- This PR carries #333's `chathistory_chunk_cmocka.c`. #333 merges clean as text with #335 and with #336, and each of those merges then breaks the test build (I ran both): with #336 the file lacks a stub for `replay_fed_slot_freed`, and with #335 it stubs the watermark functions with the old signatures. The same stub fix-ups are needed here.
+
+1. **`search_fed_line_fits` measures the SEARCH line three bytes short.** `m_chathistory.c:8380-8386` builds the probe with the bare `reqid`; the line as sent (`:8462-8465`) carries `fed_wire_id(reqid, dest_yxx)`, three bytes longer. The function's comment says "Measured as sent". Nothing shows today: the slack was four bytes and is now one. Any later growth of the id cuts a `text=` selector, which is the case this probe exists to prevent (the responder would then match rows the user did not ask for). Fix: use `fed_wire_id(reqid, "AB")` in the probe, as the K leg's `fixed` measure already does (`:6809`).
+
+2. **A test name and the comments around it describe a hop that drops the query; the code answers it.** `ircd/test/chathistory_chunk_cmocka.c:733` is named `a_query_for_a_store_gone_from_here_is_dropped`, its comment says "neither forwarded nor answered here", and it asserts that `E ABq9.IJ 0 U` is sent. The file header says "A hop drops a query". The comment at `m_chathistory.c:3849` still says "every store asked gets the same reqid". Fix: rename the test and correct those comments. The PR body and the commit message carry the same contradiction; see the description note.
+
+Minor points:
+- `fed_note_asked` (`m_chathistory.c:4366-4377`) sets the bit and increments without looking. A second call for the same request, store and leg would leave a count of 2 against one bit; the request then never reaches zero and ends at the timeout as `timed_out`. No caller does this today (each loop visits an index once). A guard (`if (FlagHas(...)) return;`) keeps the count equal to the bits for whoever adds a send site.
+- Nothing in the logs or in STATS says that a store was counted off or that a reply was refused. `chathistory_fed_store_gone` (`:4450-4476`) and the refusal path (`fed_reply_request` returns NULL, `forward_fed_reply` drops the line because the origin is us) are silent. The children leg has `fed_children_unanswered`; the page leg has nothing. During a rolling upgrade an older hub that answers for a lost store has its whole answer dropped here. Two counters in the existing federation STATS line (stores counted off; replies refused as not owed) would show that without debug logs.
+- `store_left` on a catch-up skips the retry reset as well as the retry. The departure already cancelled the retry, so nothing is lost today. It needs a second look if #335 (per-store watermarks) changes what the end of a round does.
+- Tests. The eight new cases drive the real `ms_chathistory` and `clear_server_ad`, and would fail without the change. Worth adding:
+  - No case runs a real `start_*` function, so nothing fails if a send site lacks `fed_note_asked`. One case per site with a `sendcmdto_one` capture would pin both the bit and the id on the wire. EXACT's new form has no test at all.
+  - The timer case stubs `timer_chg` and builds the event by hand. A case on the real `ircd_events.c` (departure, `timer_run`, one completion, one free; and an E between the move and the run) would cover what was checked here only by reading.
+  - `store_left` on a catch-up (the rdx stubs are `never`).
+  - The SEARCH line probe against the id as sent.
+  - The bed scenario from the brief (SIGSTOP a leaf, SQUIT it, page well under 5 s) is not part of this PR.
+
+**Open, not decided yet:** the brief said "no wire change", and this PR makes three:
+- Every query goes out under a per-store id `<reqid>[K].<YY>` (`fed_wire_id`, `m_chathistory.c:4386`), and a reply is taken only from the store the id names, while that store still owes (`fed_reply_request`, `:4401-4427`).
+- EXACT (the REDACT lookup) is addressed to each store, `Q <chan> X M<msgid> 1 <id>.<YY> <YY>` (`:7278`), instead of flooded to the direct links.
+- A hop that no longer knows a query's destination answers `E <id> 0 U` (`:8731-8735`) instead of answering from its own store.
+
+By reading, with no two-build test, each of the three works against a fork server one release older:
+- Responders only echo the id (checked at the base and at an older build, `1ba54b95`). Reply lines are measured with `strlen(reqid)`, the `reqid[32]` buffers at the base take the longer id, and K is told by the subcommand, not by the id.
+- Middle hops, old and new, route replies by the id's first two characters (`forward_fed_reply`), unchanged.
+- A bare id from an older origin passes through `fed_reply_request` (it has no `.`) and is relayed on. A bare id can never answer a request this build made, since it no longer sends one.
+- An older responder takes the addressed EXACT through its generic destination handling: the destination answers and does not propagate, and a hop forwards the 6-parameter form. An older origin still floods the old form, and the legacy propagate path is untouched (`:8806-8840`).
+- An older hub that lost the store answers under its own numeric with the store's id. A new origin refuses that and counts the store off when its SQUIT arrives.
+- CH still never crosses a stock server.
+
+One behaviour change comes with the addressed EXACT: a store behind a direct link that has no ad is now reached. Before, it was counted and never asked, so the lookup waited 5 s. No flag was added.
+
+Two calls follow from this. I have made neither.
+
+- **Per-store ids, or a shared id checked by source.** As built: an id format the origin parses (`strrchr('.')`), three more bytes on every reply line, and replies bound to one store. It is also what makes the hop's `E <id> 0 U` safe: under a shared id, that E from a storage hub would clear the hub's own bit before its rows arrive. The other way keeps the shared id, checks the owed bit by source only, and has the hop either drop the query or keep answering from its own store. An older hub answering for a lost store then sends a duplicate of its own answer, which the bit absorbs (judged by reading, not tested: the two queries differ only in their destination). Its cost: a hub's own answer and its answer for a lost store cannot be told apart, so the hop must not send a bare `E 0 U`.
+- **Keep or drop the hop's `E <id> 0 U`.** Its stated purpose is an older origin, which would otherwise wait out its deadline. It rarely serves that purpose. An older origin dedupes E per source (`e_seen[H]`), so the hop's E counts for the lost store only when the hop was not itself asked on that leg, and only for one lost store per hop per request. If the hop is a store, its real E and the `U` one share one slot and the older origin still waits the full timeout. If two stores were lost behind the hop, the second `U` is a duplicate. No harm was found at an older origin (rows are admitted by reqid there, and the `U` sets `cut`, which the timeout would have set anyway), and a newer origin drops the line. Keeping it helps an older origin in that one narrow case, and it is a path whose only purpose is older fork builds, so it needs a written removal point (the release after this one). Dropping it leaves one compat path less; an older origin behind an upgraded non-store hop then waits 5 s in that case, for one release.
+
+Your view on either is welcome.
+
+**Description:** the body's "Not in this PR" says that every store gets the same wire reqid, that reply bodies are admitted by reqid alone, and that a hop drops a query for a departed store. The code does the opposite on all three: `fed_wire_id` (`ircd/m_chathistory.c:4386`), `fed_reply_request` used by C/R/D/Z/B/T/E (`:9321`, `:9368`, `:9390`, `:9417`, `:9493`, `:9587`, `:9607`), and `E %s 0 U` at `:8731-8735`. The commit message says both "It now drops it" (in the bullet list) and, further down, "answers E ... 0 U once per query instead of nothing". Someone approving from the PR page approves "no id change, the hop drops", and something else merges; the commit message is permanent. Please rewrite the body's "Not in this PR" and take the "It now drops it" sentence out of the commit message.
+
+**Not this PR:**
+- Not traced to the end: `chathistory_forget_client` keeps `client_yxx` for an in-flight REDACT lookup (`:5827`), and `exit_one_client` calls it for a quitting user too. If another local client takes the numeric before the lookup ends, `complete_redact_fed` would judge the REDACT as that client. This PR shortens the window; it does not open it.
+- Not traced: `chathistory_update_retention_isupport(1)` in `clear_server_ad` may send ISUPPORT to clients from inside the exit. It is older code and not part of this change.
+
+
+================================================================
+#339 chathistory: a copy of a row another store already sent is not counted
+head: fix/ch-fed-copies-uncounted 5d5712464e87dc7e0201e44dd17a9b5ffab70abe
+
+--- review by MrLenin [COMMENTED] 2026-12-09T21:48:49Z on commit 5d5712464e87dc7e0201e44dd17a9b5ffab70abe
+
+Reviewed at `5d571246`. This PR sits on #333, and only its own commit (on top of `6e282f9e`) was reviewed. As posted it builds without warnings and every CMocka suite passes; merged onto the current tip (`27f4bcf3`) it builds and passes too. The findings below come from reading the code; nothing was run on a live server. Line numbers are in this PR's tree.
+
+Ready with fixes. H5 is closed for copies across responders, on all three budgets. With seven stores, a limit of 100 and six responders that each send the same 100 rows, the first responder's rows are admitted and `leg.rows` reaches 100; each row from responders two to six matches a held one in `hm_same_copy` (`chathistory_merge.c:110-135`), is freed and returns `HM_DROP_COPY`, for which `add_fed_message` sets nothing (`m_chathistory.c:5812-5825`), so `leg.rows` stays at 100 with no `fed_truncated` and no `cut`. Page-leg context counts each child once through the same walk, and `add_fed_child` walks `k_msgs` before the cap test (`m_chathistory.c:5902-5916`), so `k_count` counts each child once and a copy that arrives at a full leg still lends its tags. Two different messages cannot be taken for one (the msgid, the time and the type must all match), a page that hit no cap holds the same rows in the same order as before, and no server-to-server form changes.
+
+**Merge note:** #333 goes first, and this PR should land before #343: #343's children budget counts every copy until this copy check is in. Things to carry when this PR meets others of the set:
+- #338 removes the `e_seen` guards and adds `chathistory_fed_store_gone`. That hook should also call `hm_decl_drop_from` on both legs for the departed store, as this PR's text asks. This PR's new CMocka cases feed replies under the bare reqid and set `servers_pending` by hand; on top of #338 those replies are refused until the cases use #338's `wire_id` / `fed_note_asked` helpers.
+- #343 rewrites `hm_merge` and keeps the old inline "takes tags when it has none" rule in `hm_merge_walk`. The merged code must call `hm_lend_tags` there, or the reply-tag rule is lost in the merge. #343 also sorts the leg in `hm_merge`: among copies kept apart for a re-stamped time, the earliest time then wins, where first arrival wins now. That is compatible with this PR, which leaves those copies to the merge.
+- This PR carries #333's `chathistory_chunk_cmocka.c`. #333 merges clean as text with #335 and with #336, and each of those merges then breaks the test build (I ran both): with #336 the file lacks a stub for `replay_fed_slot_freed`, and with #335 it stubs the watermark functions with the old signatures. The same stub fix-ups are needed here.
+
+1. **A lost copy of an ordinary row still marks the page partial when another store's copy is held.** Plausible, not confirmed. It predates this PR and can be a follow-up. `ircd/m_chathistory.c:6013-6014`: `fed_row_lost` sets `req->cut = 1` for any page-leg row lost undeclared. The PR applies "one lost copy is the usual case with several stores" to REDACTs only (`hm_leg_settle_lost`); an ordinary row gets no such check. Scenario: stores A (the requester), B and C. B and C both hold a long row M, sent as multi-line CH B. The reassembly table (`MAX_PENDING_CHUNKS` 64, shared by all requests, `:3770`) is full when B's first line arrives (`:9434-9438`), so B's copy is lost and `cut` is set. C's copy arrives intact and is on the page. The page is whole but goes out marked partial, and a bouncer catch-up leg loses its complete flag (`:7518-7519`). This is the same class as H5 (a copy causing a false partial), and it grows with the store count: since #333 every responder's copy of a long row takes its own slot. A CMocka case that fills the table, or a bed run with many stores and concurrent catch-up legs over long rows, would settle it. Suggested fix: note the lost row's msgid as the PR does for REDACTs, and at completion do not count the loss when a row of that msgid is held (leg or local). That needs a flag separate from `cut`, which other paths also set.
+
+2. **No request-level test of the page leg, and none of the settle wiring.** The new unit tests exercise the change and would fail without it (`test_leg_copies_are_not_counted`, `test_leg_two_responders_declare_one_child`, `copies_of_a_child_count_once`, `a_full_children_leg_still_takes_a_copy_s_tags`). Two gaps remain:
+   - The chunk suite sends same-time copies only on the children leg (`chathistory_chunk_cmocka.c:401`, `:420`); the page-leg cases all use different times. Nothing checks through `ms_chathistory` that N same-time copies leave `leg.rows` at 1 with `cut` and `fed_truncated` clear.
+   - `a_lost_page_redact_fails_closed` calls `hm_leg_settle_lost(&req->leg, NULL, 0)` itself (`:645`). No test shows that `fed_seed_side` passes the four lists, so that a copy lost from store X with an intact one from store Y leaves the page open, and with none fails it closed.
+
+Minor points:
+- The reply tag can be lent across a semantic match, to a different message (`ircd/chathistory_merge.c:174-178`, `ircd/m_chathistory.c:6066-6067`). `hm_merge` and `context_only_peer_rows` call `hm_lend_tags` on whatever `hm_find_dup` returns, and that can be a row with another msgid (same time, sender, type and content). A TAGMSG's content is empty, so two TAGMSGs from one sender in one millisecond match. Before, such a match lent tags only to a kept row with no tags at all. Now a kept row with tags but no reply tag also takes the other row's reply tag. Inputs: list1 = TAGMSG `A-1`, `5.000`, sender s, tags `+typing=done`; list2 = TAGMSG `A-2`, `5.000`, sender s, tags `+draft/react=x;+draft/reply=P`. Result: one row `A-1` with tags `+typing=done;+draft/reply=P`. The reaction is dropped, as before this PR, and the survivor now claims to reply to P. The splice is already guarded against this (`chathistory_merge.c:531-542` lends only on msgid, time and type). The same condition in `hm_merge` and `context_only_peer_rows`, at least for the reply tag, would close it.
+- A REDACT copy dropped for budget does not count as having come intact (`ircd/chathistory_merge.c:1078-1094`). `hm_leg_settle_lost` looks for a REDACT row of the lost msgid in the held lists. A copy dropped past a cap (`chathistory_merge.c:1053-1058`, `m_chathistory.c:5910-5915`) or for an unlisted parent (`:5891-5898`) left its target in the side set but is in no list. So with store B's copy lost and store C's copy dropped for budget with its target kept, the page fails closed although the target is known and hidden. The error is on the safe side (too much withheld) and needs a loss and a full cap together. Fix: when a REDACT is dropped with its target noted, remove its msgid from `lost_rdx` or remember it as seen.
+- Plausible, not confirmed: a reply tag that does not fit is lost with the dropped copy (`ircd/chathistory_merge.c:79-80`). When the kept copy's tags leave no room, `hm_lend_tags` returns and the copy that named its parent is freed. The kept TAGMSG then has no reply tag, so the client cannot place it and the redaction filter's reaction rule cannot match it to a redacted parent. It needs a tag list within a few dozen bytes of 512. Fix: in that case keep the copy that names its parent.
+- Smaller test gaps: `hm_lend_tags` when the reply tag does not fit, and a semantic match in `hm_merge` with a reply tag on the dropped row (the first point above).
+
+**Open, not decided yet:** three points that the PR settles by building them, and that I have not decided.
+- **A declared REDACT lost on the page leg fails the page closed unless another copy is held.** Before, its declared parent went into the side set and the page was shown. The PR's reason holds: a page-leg declaration names where the row is spliced, and a responder that skipped an unreadable target declares its REDACT under the row before it (`chathistory_merge.c:1120-1122`), so the old code hid the wrong row and showed the target. That needed two faults at once, a read error on the responder and a lost row. The cost of the new rule: with one responder (two stores), a single fault now withholds every redactable row of the page. The faults are a full reassembly table, an undecodable line, or CH Z sent to a requester built without zstd. The options: accept it (safe, and rare); keep the old rule (the page is shown, the two-fault leak stays); or have responders send a skipped row's REDACT undeclared so that declarations can be trusted again, which only helps once every responder runs that build.
+- **Copies of the requester's own rows still count against the cap.** The brief's fix text said "local or another leg". The PR leaves local rows to the merge on purpose, and `chathistory_merge_cmocka.c:1555` asserts `HM_DROP_ROW` for such a copy at a full cap. It matters only when distinct peer rows plus copies of local rows exceed 500, which needs limits raised well above the defaults, or stores that disagree on hundreds of rows; at a limit of 100 the difference is small. Following the brief means dropping those copies at arrival, which needs the tag lending to local rows and the context-only path's use of those copies (`context_only_peer_rows`) to move as well, and that assertion to change.
+- **Scope.** Beyond copy counting, the commit binds declarations to responders, drops them at CH E, changes the lost-REDACT rule, keeps the target of a children-leg REDACT dropped for an unlisted parent, and changes tag lending. The rule is one subject per PR. Either it is taken as one, or the REDACT changes are split out.
+
+Your view on any of the three is welcome.
+
+**Description:** the body is behind the head commit; the commit message is the accurate one. The body says a lost page-leg REDACT "now fails the page closed even when declared". The code fails closed only when no intact copy is held (`m_chathistory.c:5944-5951`). Three "Not in this PR" items are done in the commit: the reply tag is lent to a kept copy that has other tags (`chathistory_merge.c:74-83`), a REDACT without a target agrees with none that has one (`:132-133`), and the "withholds the whole page" cost is narrowed by the settle step. Please bring the body up to the commit before anyone decides from it.
+
+**Not this PR:** a page can come out of order with two or more responders, before and after this change. The leg is in arrival order and `hm_merge` assumes sorted input (`chathistory_merge.c:145`; `m_chathistory.c:6164-6167`, `:7400`). With an empty local list and a limit of 4, A sends 2,3,4,5 and B sends 1,3,4,5: the leg is 2,3,4,5,1 and the page is 3,4,5,1. #343 makes `hm_merge` sort.
+
+
+================================================================
+#340 chathistory: the context attach reads a bounded number of children
+head: fix/ch-attach-bounded c70c77241b46a37eeec1f790f5760e20cb4006b5
+
+--- review by MrLenin [COMMENTED] 2026-12-09T21:48:51Z on commit c70c77241b46a37eeec1f790f5760e20cb4006b5
+
+Reviewed at `c70c7724` on top of `b51f53a8`. On its own it builds without warnings and every CMocka suite passes; merged onto the current tip (`27f4bcf3`) it builds and passes too. The findings below come from reading the code; nothing was run on a live server. Line numbers are in this PR's tree.
+
+Ready with fixes. H10 is closed as the brief specified it. On the responder, `fed_children_answer` (`m_chathistory.c:8422`) attaches with `history_attach_context_max(..., 100, 2000)`: the list's msgids go in a hash set (`history.c:4930-4931`) and the duplicate check is one probe (`:5030`), a `'U'` link is skipped with no fetch (`:4995`), a `'C'` link is skipped once the row has 100 attached or 2000 fetches were charged (`:4999-5001`), an `'R'` link is always fetched, and an untyped link past a bound is fetched and kept only if it is a REDACT (`:5002`, `:5068-5069`). Fetches per `K` line are therefore at most 2000 plus the REDACTs and the untyped links, and the page leg and local pages use the same bounds. The bound cannot show a redacted row: a `'C'` or `'U'` link is never a REDACT of that parent (the only writer is `history.c:1727-1735`), a read error still sets `ctx_unread`, and the rewrite to `'U'` checks that the reaction's entry exists before it stages the put (`:411-413`).
+
+The walk of the index itself stays unbounded, as the PR says. No server-to-server form changes, and each store's index is its own, so the new `'U'` value brings no skew between servers.
+
+1. **The per-row cut keeps the 100 oldest children for good, and nothing reports it.** `history.c:4974` walks a row's links in time order, and `:4999-5001` skips every `'C'` link once 100 are attached. The same 100 are chosen on every page and by every store.
+   - The first 100 win. Any stored TAGMSG with `+reply` or `+draft/reply` counts, from anyone who can speak. After 100 of them on a message, no later reaction to it is sent as context to any client. That lasts until those rows are redacted one by one (each REDACT turns one link to `'U'`) or age out.
+   - It loses state, not only count. The server does not pair reactions; a withdrawal sent as a TAGMSG (`+draft/unreact` in the react draft) is one more child. If it falls past the cut, the client is shown a reaction that was withdrawn. How a client treats that was not checked.
+   - The cut comes before the requester's filters. The attach runs before `presence_filter_and_replay` (`m_chathistory.c:2293`, then `:2300`), and under `CHATHISTORY_STRICT_PRESENCE` a reaction is judged by its own time (`ircd/chathistory_presence.c:1569-1614`). A user absent for the first 100 reactions and present for the later ones is shown none.
+   - Redacted reactions still marked `'C'` count toward the 100 and are filtered afterwards: every reaction redacted before this build ran, and one stored after its own REDACT (the PR states the second).
+   - No STATS counter or log line says that a cut happened. The requester's own cap counts (`fed_children_dropped`, `m_chathistory.c:1773`); these two bounds do not. "My reaction is missing" cannot be diagnosed.
+
+   The reactions are not lost: a client with message-tags still gets them in their own place in the timeline (`m_chathistory.c:479-480`), and got them live. What is permanent is their absence as context of the parent. Fix: count per-row cuts and budget cuts in STATS chathistory. Which children survive the cut is an open call, below.
+
+2. **Two comments state a responder bound that the code does not apply.** `include/history.h:815-817` says "a children request reads no more than it may send", and `m_chathistory.c:8414-8417` says at most `min(cap, FED_CHILDREN_MAX)` children "are read". The code passes the page bounds (`m_chathistory.c:8447`), and the comment just above that call (`:8444-8446`) explains why `cap` is not the budget. So one `CH Q K` line may cost 2000 fetches to send at most 500. Fix: make the two comments say what the code does. Whether the budget itself should follow `<cap>` is an open call, below.
+
+Minor points:
+- One row can spend the whole budget on children it never attaches (it needs existing data). The per-row bound counts attached rows only (`history.c:5080-5081`). The base build wrote replies as `'C'`, so in an existing store a thread root with 2000 or more replies costs 2000 fetches and attaches nothing. Every row after it on the page then gets no reactions, and the root's own reactions after the replies are never reached. It repeats on every page that holds the root until the replies age out. The test `replies_cost_no_read` asserts this behaviour. New replies are `'U'` and cannot cause it. Fix: bound the fetches per row too (a multiple of the per-row bound), or rewrite a link to `'U'` the first time the attach fetches it and finds a reply, so that old data costs once.
+- Each stored REDACT now does a full lookup of its target. `redacted_reaction_link` calls `history_lookup_message` (`history.c:406`), which pins a snapshot and resolves multiline content (`history.c:4833`), only to read the type and the reply tag. It runs for every REDACT row, from a client, a peer or a catch-up round (up to 200 a round), and again on the store retry. It is bounded; a lighter read would do.
+- Rolling one server back to the previous build is safe: it reads `'U'` as an untyped link. Each `'U'` link then costs a row read in redaction lookups, and counts against `CTX_REDACT_CHILDREN_MAX` (32) in the bounded lookup used for context reactions, so a reaction with more than 32 such children would be withheld. It is narrow, and worth a line in the release notes.
+- Tests. The new cases in `history_view_cmocka` run on a real store and would fail without the change, and `test_ri_link_kind` covers `'U'`. Missing: `fed_children_answer` under the bounds and its `<cap>`; a REDACT of a reaction whose row or index entry is already gone stages no put; a trimmed reaction whose link was rewritten leaves no entry; the rewrite on the store-retry path.
+
+**Open, not decided yet:**
+- **Which children survive the per-row cut, and whether the client is told.** The oldest 100, as built: stable and cheap, but first-comers hold the slots for good and later state is lost. The newest 100: the walk already visits every link, so the last 100 can be kept instead; that shows recent state, and is still wrong when a withdrawal's reaction is cut. Telling the client that a row's context was cut (a tag or a count) needs a client-visible form. In every case counters are needed, so that a cut can be seen.
+- **The index walk stays unbounded.** Every link of every row is still stepped over on the main loop (one iterator step and a value read each), so a row with very many links still costs each store a walk per page, without the fetches. Either that is accepted until the REDACT links can be found apart from the rest (an index change), or the walk is bounded now and fails closed (hides the row) past a limit.
+- **The children responder's budget.** 2000 fetches per `K` line to send at most `<cap>` (500), as built, or a budget tied to `<cap>`. The inline comment argues for the first; the header comment and the PR body claim the second.
+- **Old reply links typed `'C'`** (the first minor point): leave them to age out, or have the attach retype them as it meets them.
+
+I have not decided these; your view on any of them is welcome.
+
+**Description:** the body says a children request's answer "reads no more than it is allowed to send". The code uses the page bounds (finding 2); the commit message has it right. The body also does not mention the new `'U'` value in the on-disk reply index: a reply that is not a TAGMSG or REDACT is written `'U'` (`history.c:1727-1730`), and a reaction's link is rewritten from `'C'` to `'U'` in the batch that stores its REDACT (`redacted_reaction_link`, `history.c:398-417`, `:1640-1643`, `:1733-1735`). That is a change to stored data and belongs in the description.
+
+
+================================================================
+#341 chathistory: a page query names its requester
+head: fix/ch-page-query-identity 89f7a3fb3e724a0dfb548a3080ac900f1b56729e
+
+--- review by MrLenin [COMMENTED] 2026-12-09T21:48:54Z on commit 89f7a3fb3e724a0dfb548a3080ac900f1b56729e
+
+Reviewed at `89f7a3fb` on top of `b51f53a8`. On its own it builds without warnings and every CMocka suite passes; merged onto the current tip (`27f4bcf3`) it builds and passes too. The findings below come from reading the code; nothing was run on a live server. Line numbers are in this PR's tree.
+
+Sound as far as it goes, but it does not close H11, as its own "Not in this PR" says. It is sound for the case it does fix: a numeric that now belongs to another account no longer has its page filtered by that other account's presence. At the base the responder filtered such a page by the wrong account, and the origin's post-filter cannot put rows back. Now `ircd_strcmp(account, token)` fails in `targets_requester`, no filter opens, and the origin filters. A numeric that is known and matches is filtered as before (a BX swap keeps the account, so the token still matches), and `F` still goes through `has_ops_override` on the verified client.
+
+The wire form is safe to send first, because every older receiver ignores the field. A fork responder one release older (`b51f53a8`) reads `parv[11]` only for K (`b51f53a8:8684`), T (`b51f53a8:8771`) and S (`b51f53a8:8991`), so a page ignores it; a middle hop of that build forwards it whole as a trailing parameter (`b51f53a8:8602-8606`), and one older than `2bb5a0c2` drops it, which leaves the responder on the numeric alone; this build does the same when it gets the old form. No query is addressed across a stock server (a store's ad does not cross a stock hop, `m_endburst.c:263-274`), the TARGETS token parses the same with the `:` as without (it starts with `A` or `S` and holds no space), and the worst line found (a 200-byte channel, BETWEEN with two msgid refs, `S` plus a 39-byte session id) is about 440 bytes, under 510.
+
+1. **H11's own case is unchanged.** H11 is a responder that cannot resolve the numeric (an alias it lacks, BX lag) and so walks unfiltered, which gives wasted rows and false "truncated" flags. At this head `targets_requester` (`:3552-3586`) returns NULL for an `A` token unless `findNUser` finds the numeric and its account matches, and the block at `:8884-8902` then opens no filter. Input: a requester on an alias numeric the responder does not know, token `Aann`. Outcome: an unfiltered walk, the `limit+1` probe counts rows the requester never saw, and `E ... T` goes out although nothing visible was cut. That is what the base does. The requester is also still found by numeric, with the account as a check, and not addressed by account. The token is on the wire, which is the half any fix needs; what a responder does with it when the numeric does not resolve is the open call below.
+
+2. **The reason given against filtering by the account's record applies equally to the path that does filter.** The code fact is confirmed; the hazard is plausible, not confirmed. The PR says that filtering an unresolved requester by its account's presence record was tried and dropped, because that record may lag on a relinking store and would hide rows from a page answered as complete. But a resolved requester is filtered by that same record: `presence_query_filter_open` (`ircd/chathistory_presence.c:1663-1707`) uses the client only for `presence_anchor_for` (`:872`), which returns the account name, and then loads `acct_load(account, target)`. Nothing in it depends on the client beyond its account. So one of two things is true. Either a lagging record can hide rows today for every resolved account requester, which is a hole at the base and needs its own fix. Or the record is current enough, and an unresolved `A<account>` requester could be filtered by it too, which would close H11. What settles it: whether a store can answer page queries (its `CH A S` accepted, its burst ended) before the account presence records for its channels are current, and whether a client being known on the responder guarantees more than the record does. The presence sync was not traced for this review.
+
+3. **Two of the new test cases pass whatever the token logic does.** In `a_page_s_requester_is_named_by_its_account` (`ircd/test/chathistory_search_job_cmocka.c:1049`) the reused-numeric case and the `S` token case would fail at the base, which opened the filter; the matching case passes both ways. The "older origin" case (`:1063`) and the ":full, unresolved" case use an unknown numeric, so `pf_opens == 0` with or without the token logic. The old form with a known numeric, which must still filter, is covered only indirectly, by the existing SEARCH case that takes the same no-token path. A direct `q_page_as("L", "PCDAAB", NULL)` expecting 1 is one line. Also missing: anything on the origin side (that a channel page carries the token, that a PM page does not, that the autoreplay line carries it; the three format strings were checked by reading only), and a SEARCH line whose selectors start with `A`, to pin the subcommand guard at `:8889-8890`.
+
+**Open, not decided yet:** what a responder should do with `A<account>` when the numeric does not resolve.
+- **Leave it, as this PR does, and keep H11 open.** Aliases and BX lag keep producing unfiltered walks and false cuts, more so with more hops. There is no new risk. The PR would then be the first of two ships: the token on the wire is what either option below needs, and older receivers ignore it. Its text should in that case stop presenting the reused-numeric case as H11.
+- **Filter by the account's presence record.** That closes H11. It needs a way to open the filter from an account name. The risk is the one the PR names, a lagging record hiding rows in a page marked complete; by finding 2 that risk, if it is real, already exists for resolved requesters. `F` cannot be honoured without the client, so those requests stay unfiltered.
+- **Filter by the record only when the responder knows it is current** (for example, not while its own presence sync is still running), and walk unfiltered otherwise. That closes most of H11, and it needs such a signal to exist.
+
+I have not decided between them. Your view is welcome, on finding 2 in particular.
+
+**Description:** the body says "New and extended cases in the CMocka suites chathistory_presence_cmocka and chathistory_search_job_cmocka". Only `chathistory_search_job_cmocka.c` changes in this PR; the presence suite is untouched.
+
+
+================================================================
+#342 chathistory: a hidden member's JOIN and Net Rider KICK, once and quietly
+head: fix/ch-hidden-join-once d9de159598f55f0b973ca6df139fc61c0b5df0b8
+
+--- review by MrLenin [COMMENTED] 2026-12-09T21:48:56Z on commit d9de159598f55f0b973ca6df139fc61c0b5df0b8
+
+Reviewed at `d9de1595` on top of `b51f53a8`. On its own it builds without warnings and every CMocka suite passes; merged onto the current tip (`27f4bcf3`) it builds and passes too. The findings below come from reading the code; nothing was run on a live server. Line numbers are in this PR's tree.
+
+Ready with fixes, with one open question that decides whether it can land as it is: the tagged CLEARMODE relay against a fork server one release older (finding 1). The three parts H9 names close when every fork server runs this build, and I found no bug in the new code paths. The +D branch of `joinbuf_join` (`channel.c:6276-6307`) sends the JOIN to the joiner's own connections and stores nothing, and the reveal stores one row under the derived id (`channel.c:6548`). A CLEARMODE has one event id along a chain of servers on this build: the oper's server mints it with one clock read (`m_clearmode.c:193-194`), the others take it from the line (`m_clearmode.c:189-191`), each derives the same reveal JOIN ids from it, and only the event id goes on the wire. A Net Rider KICK of a hidden member is shown to the victim and its devices only and stores no row, from a burst (`m_burst.c:702`, `716`) and from a swap (`bouncer_session.c:10874`, `10884`). Stock servers and X3 see no byte change: links that are not IRCv3-aware get the untagged buffer (`send.c:2909-2915`), and the KICK lines are unchanged.
+
+One change reaches beyond +D: when this server flushes a tagged MODE or OPMODE line in more than one chunk, chunk 2 and later get a fresh msgid instead of the line's again (`mb_line_id_used`, `channel.c:3247-3255`). That applies to every channel.
+
+1. **A fork server one release older puts every chunk of a tagged CLEARMODE under the event's msgid.** Read on both sides. `m_clearmode.c:336-340` tags the relay (`sendcmdto_set_s2s_tags` and `want_s2s_tags`). At the base the relay is untagged (`m_clearmode.c:315` at `b51f53a8`); CLEARMODE was the one mode-changing line that never arrived tagged. A server at `b51f53a8` reuses the incoming msgid and time for every flush of the ModeBuf (`channel.c:3219-3224` at `b51f53a8`), and its store key is target + time + msgid (`history.c:232`, `1541`).
+
+   Scenario: server A runs this build, servers B and C are one release older. An oper on A runs `CLEARMODE #c` (default control `ovpsmikblL`) on a channel with 8 ops and 5 bans, which makes three chunks. On B and C, clients get three MODE lines under one msgid and one time, and the store keeps one row where today it keeps three rows under three ids. The same follows for a CLEARMODE that reaches A untagged from services, which A now tags onward. The reveal JOINs are fine on the older servers: they derive them from the line's msgid, the same ids as here. An older server also relays the line untagged, so servers past it start a new event.
+
+   The brief's H9 text assumed that an older peer ignores the tag and mints its own id, as today. It does not, and this PR's mixed-version note says so. The sender and the receiver ship together here, where the one-release skew rule asks for receiver-first or a flag, and there is no two-build test. What to do about it is the first open call below.
+
+2. **A hidden member's QUIT and NICK rows are still stored.** `store_quit_events` (`s_misc.c:294-309`) and the NICK row loop (`s_user.c:1919-1931`) walk every membership with no `IsDelayedJoin`/`IsZombie` skip. The live sends skip both (`send.c:3278`, `3477`). Scenario: X joins +D `#c`, never speaks, quits. After this PR there is no JOIN row and no PART row, but there is a QUIT row for `#c` on X's server and on every server with a member of its own there. A page shows "X quit" for someone the channel never saw, and discloses the hidden member. The loops predate this PR, and before it X's own server at least held the pair. It is the case the PR's own comment argues from ("the channel never saw this JOIN, and its PART is not stored either"). Fix: skip a membership that is delayed or a zombie in both loops.
+
+Minor points:
+- The reveal JOIN can sort after its MODE where the line's time was replaced. `reveal_msgid_for` reads the line's time only when no event was passed (`channel.c:6491-6494`). CLEARMODE passes the event (`channel.c:2993-2995`), so the clamp at `channel.c:6512` is skipped. When the sender's clock is more than `HLC_MAX_FORWARD_MS` (60 s) ahead, `parse.c:2528` replaces the line's time. The MODE rows use that replaced time (`mb_event_ms`); the JOIN uses the msgid's time less 1 ms, which is later than the MODE and ahead of this server's clock. The tagged plain `MODE -D` path keeps the clamp (CMocka `reveal_before_a_line_whose_time_was_replaced`). Fix: hand the event's time to `show_delayed_joins` / `RevealDelayedJoin` and clamp against it.
+- Plausible, not confirmed: the membership keeps the hidden-time JOIN msgid after the reveal. `RevealDelayedJoin` (`channel.c:6516-6553`) stores the row under the derived id but leaves `member->join_msgid` / `join_tv` alone. `bounce_send_channel_state` (`bouncer_session.c:19068`) and `bounce_sync_alias_join` (`bouncer_session.c:12174`) replay that id to a device at revive or attach. After this PR that id names no stored row on any server. A client that de-duplicates its restore JOIN against history would show two JOINs for itself (the same count as before on the joiner's server, where the extra was the hidden-time row). Reconnecting a device of a member that joined hidden and was revealed, and then fetching history, would settle it. Fix: restamp the membership (and its alias copies) with the reveal's id and time.
+- `channel_kick_hidden` does not apply the profile filter that the channel-wide send applies (`persistence_channel_visible`). The hidden JOIN and PART loops never did either. Noted in passing, not traced.
+- Tests. `a_mode_event_names_each_chunk_by_what_it_shows` covers the ModeBuf rules, `test_msgid_derive_chunk` covers the hash, and `test_burst_netride_hidden_member_kicked_quietly` would fail without the fix (it files the device with `CHFL_DELAYED | CHFL_ALIAS`, a state no filing path produces, which is harmless to what it asserts). Missing:
+  - `do_clearmode` itself with tagged, untagged and `FEAT_MSGID` off inputs, and the tag on the relay. The suites exercise `modebuf_event` only.
+  - The removed hidden-time JOIN store: nothing asserts that no row is written.
+  - `m_kick` / `ms_kick` telling a device, and the swap kick.
+  - A two-build case, which the skew rule asks for.
+  - The bed cases H9 names: two servers for the JOIN row, three stores for the CLEARMODE copies.
+
+**Open, not decided yet:**
+- **The CLEARMODE tag against a fork server one release older (finding 1).** The size of the effect: an oper CLEARMODE during the skew window that is split into several MODE lines. The older servers show those lines under one msgid and store one row of them. Servers on this build are not affected. There are three ways to go, and I have not chosen one:
+  - Receiver first, and the tag a release later. This release keeps the receive side and passes on a tag that arrived, but the origin does not tag; the next release tags. Cost: CLEARMODE ids stay per server for one more release.
+  - Carry the event id another way: as a trailing parameter instead of the tag. Stock `ms_clearmode` (`ircd/m_clearmode.c:318-334` in stock nefarious2), X3's `cmd_clearmode` (`src/proto-p10.c:2694-2720` in X3) and an older fork server read only the channel and the control string, and rebuild the relay without the parameter, so they behave as today. Cost: a new parameter on a line that stock servers and X3 parse, and the time has to come from the id.
+  - Accept it. Cost: for the window, the older servers show a split CLEARMODE under one msgid and keep one row of it.
+- **A canonical order for CLEARMODE's status and ban lines.** The chunk id hashes the line's text (`channel.c:3238-3241`), and the text lists nicks and bans in `chptr->members` / `banlist` order. `add_user_to_channel` prepends (`channel.c:853-857`). A burst sends members in list order and the receiver prepends each, so a server that learned the channel by burst holds it reversed. With alice, bob and carol opped on A in that order and C linked later, A shows `-ooo carol bob alice` and C shows `-ooo alice bob carol`: two ids, and a federated page shows both. (The mechanism was read, not run.) So only lines of simple flags alone (`-D`, `-imnpst`) or with equal list order are unified, and with many stores restarted at different times copies of the status and ban lines are to be expected. This is no regression and the PR body states the limit; the reveal JOINs, which are what H9 names, are keyed by member and not affected. Sorting before the ModeBuf is filled would give every server the same text and so the same id, at the cost of a changed order inside the live line and a sort per CLEARMODE. The other choice is to leave it and accept the copies.
+- **Chunk 2 and later of a relayed tagged MODE.** It is minted fresh per server now, so two branches that both split one line disagree on that chunk. Before, they agreed on an id that named two payloads and overwrote a row. `msgid_derive_chunk` on the line's id would keep the branches in step. No ordinary path was found where a receiver splits a tagged line that its origin sent as one chunk, so this may not be worth code.
+
+Your view on any of the three is welcome.
+
+**Not this PR:**
+- Plausible, not confirmed: `do_clearmode`'s member loop (`m_clearmode.c:272-304`) does not skip alias memberships, so a session with devices in the channel looks to appear once per device in the `-o`/`-v` line. That text now feeds the chunk id.
+- Servers with different `JOIN_ON_REMOVEDELAY` settings reveal at different events, and so under different JOIN ids.
+
+
+================================================================
+#343 chathistory: ask for the children of rows only a peer returned
+head: fix/ch-peer-children f82153c2d222fbcbc0181de4ecc224864f25cf42
+
+--- review by MrLenin [COMMENTED] 2026-12-09T21:48:03Z on commit f82153c2d222fbcbc0181de4ecc224864f25cf42
+
+Reviewed at f82153c2 on top of 3b5b1aee, which is #338's head; #338 in turn sits on #333. I reviewed only this PR's own top commit. The branch as posted builds without warnings and every CMocka suite passes; merged onto the current tip (27f4bcf3) it builds and passes too. The findings below come from reading the code; nothing was run on a live server. Line numbers are in this PR's tree.
+
+**Ready with fixes.** H2's scenario is closed for channel pages: with P only on B and its reaction R only on C, the last E calls `fed_legs_done`, `hm_peer_children_wanted` picks P (no context range for it was received here), `fed_ask_children` sends the K line to each K-capable store, C answers R, and `send_fed_response` splices R after P (`m_chathistory.c:6292-6310`). The second ask is bounded: it happens once (`k_second` is set before anything is sent, on the last-E path and on the timer path), it names at most the rows the merge keeps, both asks share the one `FED_CHILDREN_MAX` budget, and it keeps the request's original deadline; moving the timer back from inside its own expiry is safe, because `timer_run` re-queues a timer that `timer_chg` touched during its callback (`ircd_events.c:569-572`, `:597-604`). No wire form is added or changed, and a fork server one release older answers a second K under the same id like the first, because its K handler keeps no record of the ids it has answered.
+
+**Merge note:** this lands after #333 and #338, and #339 should land before it: finding 1 depends on #339's copy check. After that rebase `add_fed_child` needs another look. I have not checked how #339's `hm_merge` hunk and its reworked declaration tables combine with the rewrite here.
+
+1. **The children budget counts every copy, so a third store's only child can still be dropped.**
+   `m_chathistory.c:5976-6035` (`add_fed_child`; the cap test is at `:6000`), `:6620-6633` (every `children_store` is asked).
+
+   `k_count` is one budget of `FED_CHILDREN_MAX` (500) for both asks, and at this head `add_fed_child` has no copy check. The second ask goes to every K-capable store, the stores that returned the row included. Those stores already sent the row's children as page-leg context (the page responder attaches them, `:9354`) and send them again on the K leg. Copies are removed only at the splice (`:6309-6310`), after the cap was applied in arrival order.
+
+   Scenario: requester A; B and D both hold the page's 100 peer-only rows and the same 260 reactions to them; C holds one more reaction R to one of those rows. The second ask goes to B, C and D. If B's and D's answers arrive before C's, `k_count` reaches 500 inside D's answer and R is dropped (`fed_children_dropped++`). The page shows the row without R, which is H2's failure, and nothing marks it. REDACT children are not affected: past the cap their target still goes into the side set (`:6004-6005`).
+
+   This is not a regression (before, R was never asked for), and the first ask's children are safe because they arrive before the second ask starts. #339 adds a copy check to `add_fed_child`, against `k_msgs` only; a child already held as page-leg context still counts once. After #339 the budget holds one copy per distinct child, which is enough.
+
+   Fix: land #339 first or together with this, and re-check `add_fed_child` after the rebase. Optionally also drop, uncounted, a K-leg child whose msgid the page leg already holds as context.
+
+2. **The timer paths and the visible result of H2 have no test.**
+   `chathistory_chunk_cmocka`, `chathistory_merge_cmocka`. The new cases do exercise the change and would fail without it: the second ask's exact wire text on the last E, `k_pending` and `k_ids` extended, no third ask, the three "nothing wanted" cases, the departure path, and the pick. Missing:
+   - the deadline arriving during the second ask: the request completes, not `cut`, not `timed_out`, with the unanswered store counted;
+   - a store leaving during the second ask when it was the last one owed: the request completes from the timer with no further send;
+   - a last E in the deadline's own second (first minor point below);
+   - a child arriving on the second ask (`CH C` + `CH R` under `<reqid>K` from a store that already answered the first) and ending in `k_msgs` under P. The current cases stop at the completion stub, so the observable result of H2 (P shown with R) is asserted nowhere;
+   - the storeless auto-replay request: that its K line carries the type mask.
+
+   The bed test H2 asks for (P only on B, the reaction only on C, three stores) is not in this PR and is still owed.
+
+Minor:
+- `m_chathistory.c:6693-6698`, against `:6381-6382` and `:6791-6796`: the last-E path asks when the ask cannot help. The timer path tests `req->deadline > CurrentTime` and the last-E path does not, so a last E in the deadline's own second sends the K lines, the timer completes the request at once, and the replies are dropped. Neither path checks that the requester still exists (`findNUser(req->client_yxx)`), in which case completion sends nothing. The first ask counts the K-capable stores before it picks (`:6791-6796`); the second runs the pick (a quadratic walk over up to 500 + limit rows, plus up to log2(n)+2 window reads) and only then finds no store in `fed_ask_children`. All three cost work, not correctness. One guard at the top of `fed_ask_peer_children` covers them.
+- `m_chathistory.c:6627-6631`: both asks add to the same `fed_children_asked` / `lines` / `unanswered` counters, so a page that waited for the second ask until the deadline shows only as "unanswered" K stores. A counter of second asks, and of second asks cut by the deadline, would let "pages got slower" be diagnosed without debug logs.
+
+**Open, not decided yet:**
+- **The `hm_merge` rewrite: in this PR, or as its own commit ahead of it.** `hm_merge` now sorts each input by (time, msgid) before merging (`chathistory_merge.c:84-209`). By my reading (not run) the defect it fixes is real and separate from H2: at the parent (3b5b1aee) the peer leg is in arrival order (`hm_leg_add` appends), `hm_merge` walked it as if it were sorted, and nothing in `send_fed_response`, `autoreplay_page` or `replay.c` sorts after it, so with two responders holding different rows a page came out mis-ordered and its limit cut kept the wrong rows (LATEST 1 with q(3.0) then p(1.0) kept p). The brief does not list it. This PR needs the fix for the ask and the page to agree, but the fix changes every federated page, the catch-up pages and SEARCH. Keeping it here puts a change to every federated page under an H2 title. Splitting it out costs a rebase, and lets it be tested on a three-store bed by itself.
+- **Whether the second ask also goes to the stores that already returned the row.** As built, and as the brief's fix text says, it goes to every K-capable store (`m_chathistory.c:6620-6633`). A store that returned row P on the page leg attached its children of P to that answer, and asked again it returns the same children; only a store that did not return the row can add one. With two stores the second ask can therefore never find anything, yet every federated channel page with a peer-only row whose range the requester did not receive pays one more round trip and one more reply-index read on the peer. With more stores, each store that returned the row is asked again, and its copies are what finding 1 counts. The one gain from asking them again is a second 500-child budget when the page leg's `MAX_FED_CONTEXT` overflowed. The options: every K-capable store (simple, with that waste); only the stores that did not return the row (needs the responder recorded per row, removes the waste and most of finding 1); or a coarse middle, skipping the second ask when there is exactly one K-capable store and it answered the page leg. The storeless auto-replay and a store's bouncer catch-up run their channels one after another, and each such page now waits for the slowest K-capable store twice, so a reconnect after a split can take about twice as long; H12's measurement should include the second ask.
+- **Time left for the second ask.** It gets what remains of the one deadline. A page leg that took most of it leaves the second ask almost nothing, and the cut is silent: the page goes out without the missing reactions and with no partial mark, which is the existing rule for a context gap. Either that is accepted, or the second ask gets a floor, which lengthens the worst-case wait.
+
+I have not settled any of these; your view is welcome.
+
+**Description:** the body's "Not in this PR" item says a row that `hm_leg_derive` reclassifies as context can still be asked about. The commit moves those rows first (`hm_leg_derive_in_place`, `chathistory_merge.c:1208-1220`, called at `m_chathistory.c:6674`) and has a test for it, so that item describes an earlier round.
+
+**Not this PR:**
+- `search_fed_rows` (`m_chathistory.c:8349-8352`) sets `req->local_msgs` and `req->leg.msgs` to NULL after `hm_merge` without freeing them, so the source rows of every federated SEARCH leak; this PR only edits the comment above it. It is filed as #354.
+- PM targets. Both asks and the K responder are channel-only (`m_chathistory.c:6668`, `:6786`, `:8870`), because the received-range test uses per-channel receive windows. H2's shape also exists for a PM pair whose devices sit on different servers, so H2 stays open for PMs until K has a range test for pairs.
+
+
+================================================================
+#344 metadata: the attach pull's window is per link
+head: fix/md-pull-dedup-per-link 4e90533d6aeeb90db6e3e294ae08ca9cd61c4655
+
+--- review by MrLenin [COMMENTED] 2026-12-09T21:48:06Z on commit 4e90533d6aeeb90db6e3e294ae08ca9cd61c4655
+
+Reviewed at 4e90533d on top of b51f53a8. On its own it builds without warnings and every CMocka suite passes; merged onto the current tip (27f4bcf3) it builds and passes too. The findings below come from reading the code; nothing was run on a live server. Line numbers are in this PR's tree.
+
+**Ready.** M7's scenario, on A with links B and C, now goes right: the account attaches while C is split, so only B is asked and (B's id, account) is recorded; C relinks with a new `struct Server`, a new `MdSyncLink` and a new id; at the second attach inside the window B is skipped and C, which has no record under its id, is sent the pull. The per-link state is freed with the link (`mdsync_link_free`, from the one place a server's `struct Server` is freed, `ircd/list.c:716`), and the table holds ids and names, never pointers. A gone link's pairs can never match again because ids are not reused, so they only bring the next whole-table wipe sooner. Every failure mode I could construct costs one extra pull, never a skipped one.
+
+**Merge note:** #348 sits on this PR, so this one lands first.
+
+Two minor points, neither of which holds it up:
+- `ircd/metadata_sync.c:1358-1365`: the sweep still records an account when it is queued, not when it is asked. An account queued behind a batch the peer never answers (M6) is in the table as pulled from this link although no request for it went out, and an attach of it within 60 s of the link's end of burst skips that link. Before this PR the same note suppressed every link, so this is strictly better than the base, and #348 moves the note to the moment the batch is sent. It matters only if this PR ships and #348 does not.
+- `ircd/test/mdsync_pull_cmocka.c`: no case drives `mdsync_link_eob`, so the second half of M7 (at the base, a sweep's notes silenced attach pulls to all links for 60 s after any relink), which `metadata_sync.c:1364` fixes, has no test. A case that would cover it: links B and C, sweep B, attach within the window; C is asked, B is not. #348's sweep tests use one link only, so they do not cover it either. Also without a case: an 'R' record followed by an 'A' attach inside the window (the scope rule at `:1048`).
+
+
+================================================================
+#345 metadata: the end-of-burst sweep does not stall on an unanswered request
+head: fix/md-sweep-deadline 3def1ba5b9c41d8415b3762ec26ea95b8be862f8
+
+--- review by MrLenin [COMMENTED] 2026-12-09T21:48:08Z on commit 3def1ba5b9c41d8415b3762ec26ea95b8be862f8
+
+Reviewed at 3def1ba5 on top of b51f53a8. On its own it builds without warnings and every CMocka suite passes; merged onto the current tip (27f4bcf3) it builds and passes too. The findings below come from reading the code; nothing was run on a live server. Line numbers are in this PR's tree.
+
+**Ready with fixes.** M6's stall is gone for any request after the first: past its deadline, at 60 to 75 s, a link that answered an earlier request has this one passed over and the next batch sent (`ircd/metadata_sync.c:1437-1443`); a late answer to the passed-over request is ignored as stale and its rows are still applied. The timer has no lifetime problem: it is one static `struct Timer`, armed once and never deleted, and its callback keeps no pointers. It walks `cli_serv(&me)->down` and reads each link's `mdsync` fresh, so a link that went is simply not found. What is left is the first request of a sweep (findings 1 and 2).
+
+**Merge note:**
+- With #349, plausible, not confirmed (I read only the relevant hunk of #349): #349 adds an early-return branch at the top of `mdsync_eob_send_next` that sends a resume ask under `eob_outstanding_seq`. This PR sets `eob_deadline` at the end of that function and does not clear it when an answer arrives. Merged mechanically, a resume ask runs under the previous request's deadline and can be passed over seconds after it was sent; its `MD .` is then stale and #349's paging of that account stops. Whichever lands second should set the deadline in that branch too, and clear #349's resume stack in `mdsync_eob_end`.
+- With #344: the setup in `mdsync_sweep_cmocka` uses the base signatures of `mdsync_note_pulled` and `mdsync_pull_recent`, which #344 changes.
+
+1. **After the grace the sweep ends for good; a late first answer does not bring it back.**
+   `ircd/metadata_sync.c:1430-1435`, `:1159-1168`, `:1382-1388`; `ircd/test/mdsync_sweep_cmocka.c:240-242`.
+
+   A link that has answered nothing waits 60 s and then 240 s more, and then `mdsync_eob_end` frees the queue and zeroes `eob_outstanding_seq`. When the first `MD .` arrives at 301 s, `mdsync_on_pull_end` logs it at L_DEBUG as stray and nothing more is sent. The first batch's rows still arrive (they do not depend on the sequence number), but every account past the first batch (with 500 attached accounts, 484 of them or more) is never asked of this link by the sweep. Nothing retries. An attach of one of those accounts does pull it, because the sweep's note is past the window by then, but an account that stays attached, which is the normal state of a bouncer session, is not asked until the link's next end of burst.
+
+   The behaviour is confirmed by trace and by the PR's own test `a_silent_link_s_sweep_ends`. How often a live peer is that late is plausible, not confirmed; a measurement of the first answer after a large burst on a multi-server bed would settle it.
+
+   I read this as deliberate: the PR's own comment says the unsent accounts wait for a later pull. The timeout does not rest on how long a server may be away: the peer is linked the whole time, and the state dies with the link. It is still a guess about a live peer, and a wrong guess costs the rest of the sweep, not just a retry. Of the peers the PR text names for it, one cannot occur on a direct fork link and the other answers no pull at all: a fork peer always sees this server as IRCv3-aware, because `v` is sent unconditionally in the SERVER line (`ircd/s_bsd.c:748`, `ircd/s_serv.c:164`), and `ms_metadata` dispatches `MD ?` with no feature gate and answers even without a store (`ircd/m_metadata.c:3398`, `ircd/metadata_sync.c:783-865`); a pre-W4 peer never answers, and for it waiting and giving up end the same way. So for any peer that does serve pulls, silence past 300 s means slow or stalled, and that is the case the give-up harms.
+
+   Whether the sweep should keep its queue and resume is under "Open" below.
+
+2. **A refused or lost first request still costs the whole sweep.**
+   `ircd/metadata_sync.c:1419-1436`.
+
+   M6 names "a pull that `md_pull_parse` rejects" as a cause. If the rejected request is the first, `eob_answers` stays 0, so the sweep waits and then ends: the result is the base's (16 accounts asked, the rest never), now logged. With today's parser a well-formed request from this build is not rejected (names are at most ACCOUNTLEN = 15, `ircd/metadata_lww.c:715`), so this needs two builds that disagree on the form. It is a gap in the fix, not a likely event.
+
+   Fix: treat any `MD .` from the link as proof that it takes part (a late or stale sequence number, or sequence 0 answering an attach pull), and once that is proven, pass the first request over like any other. The cost is one more input to `eob_answers`.
+
+Minor:
+- `ircd/metadata_sync.c:1437-1443`: passing over gives up the one-request-in-flight bound. A peer that answers slower than one batch per 60 s is sent a new 16-account request every 60 s regardless, and each "passed over" request is still answered, so the completion line's "passed over unanswered" count includes answered ones. It is bounded by the queue (at most 256 requests and 256 L_WARNING lines over about four hours for a full 4096-account queue). I see no failure from it short of a link slower than one answer per minute, where the peer's sendq toward this server would grow.
+- Tests. The four cases in `mdsync_sweep_cmocka` cannot pass without the change. Not covered: the last batch left unanswered (the sweep must complete and free its queue); and `mdsync_link_eob` itself is not driven, so the per-sweep reset of `eob_answers` and `eob_unanswered` is untested.
+- Neither duration is derived from a measurement. The 60 s is tied to the pull window (the compile-time check at `ircd/metadata_sync.c:746`); the 240 s grace has no stated basis.
+
+**Open, not decided yet:**
+- **What a silent first request should lead to.** The brief allowed "send the next batch, or give up on the sweep". The options:
+  - Give up at 300 s, as built. It frees about 70 KB at most. It loses the rest of the sweep if the peer was only slow, and a late answer does not bring it back (finding 1).
+  - Keep the queue for the life of the link and resume in `mdsync_on_pull_end` when the answer comes. No data path then depends on a duration, and `MDSYNC_PULL_GRACE` goes away. A peer that never answers holds the queue (at most 4096 x 17 bytes, about 70 KB per link, which `mdsync_link_free` already frees) until the link goes, as on the base, with one L_WARNING and then silence. The "too late" assertion at `mdsync_sweep_cmocka.c:240-242` would reverse.
+  - Pass the first request over like any other. That sends a 16-account request every 60 s to a peer that may ignore them all, bounded by the queue, and it covers finding 2 with no further logic.
+- **Whether the give-up or the first-request warning should reach opers.** Both are log lines only. A sweep that ends unanswered means a link is exchanging no metadata; a bounded SNO_NETWORK notice, once per sweep, would make that visible without the log.
+
+I have not settled either; your view is welcome.
+
+
+================================================================
+#346 metadata: a server without a store still relays account rows
+head: fix/md-no-store-relays ff17e72248143e99285cda8b31a3b3b7b86623ce
+
+--- review by MrLenin [COMMENTED] 2026-12-09T21:48:11Z on commit ff17e72248143e99285cda8b31a3b3b7b86623ce
+
+Reviewed at ff17e722 on top of b51f53a8. On its own it builds without warnings and every CMocka suite passes; merged onto the current tip (27f4bcf3) it builds and passes too. The findings below come from reading the code; nothing was run on a live server. Line numbers are in this PR's tree.
+
+**Ready with fixes.** M8's scenario (A, L and B in a line, L's store failed to open, a user on A sets a key) now goes right in `ms_metadata_stamped`: with no store, `metadata_memory_stamp_take` notes the stamp and returns 1, `metadata_stamp_seen` folds it into the HLC, and the row is applied to L's memory, told to L's subscribers and relayed to every link but A (`ircd/m_metadata.c:3432-3435`), so B gets it. A delete goes the same way. A server with a store behaves as before: each hunk is either inside `!metadata_lmdb_is_available()` or a move with the same effect. I found no relay loop and no duplicate: the relay excludes the arrival link, and a second copy of a row is dropped by the table.
+
+**Merge note:**
+- With #347, plausible, not confirmed (it depends on #347's final shape): #347 lets a row up to twice the forward bound ahead be taken, so a taken row can sit ahead of this server's HLC, and it makes a store-backed writer stamp past the stored row (`md_stamp_beat`). The storeless writer here ignores the table's answer (`(void)metadata_memory_stamp_take`, `metadata_sync.c:332`). With both merged, a storeless write could be stamped below the row it replaces: applied here, dropped by every peer. The storeless branch then needs the same "stamp past the noted row" rule. Also, #347 replaces the HLC fold in the merge with `md_hlc_adopt` and this PR moves it into `metadata_stamp_seen`; one helper should survive.
+- With #350, not a clash but a limit to record: #350 relays the `$cleared` floor row from a storeless server, but such a server keeps no floor, so it converts nothing and the stamp table knows nothing of the floor.
+
+1. **The stamp table compares key names case-sensitively; the store folds them.**
+   `ircd/m_metadata.c:3060` (`char key[METADATA_KEY_LEN]; /* case-sensitive */`), `:3178` (`strcmp(k->key, key)`); the account half is folded by hand at `:3169-3170`.
+
+   The store keys a row by `build_lmdb_key`, which folds both the account and the key with `db_casefold_bytes` (`ircd/metadata.c:157`, `:163`), and memory compares keys with `ircd_strcmp`. So "Avatar" and "avatar" are one row everywhere except in this table, where they are two entries. Both spellings do travel. A live relay carries the writer's spelling. A row loaded from a store has the folded spelling (`metadata_account_list` copies the key from the store key, `metadata.c:1432`), and that is what a store-backed server bursts (`s_serv.c:643`) and answers pulls with (the brief's own "key spelling differs between servers" item).
+
+   Scenario:
+   1. Storeless S takes the live row `=ann 1700000001000.0.3 Avatar * :new.png`. It is noted under "Avatar".
+   2. D relinks after a split in which it missed that write. A user of the account is online on D, so D's burst carries `=ann 1700000000500.0.7 avatar * :old.png`.
+   3. `metadata_memory_stamp_take("ann", "avatar", ...)` finds no entry and returns 1. S applies old.png over new.png in memory (the memory lookup is case-insensitive, so the same entry is overwritten), tells its subscribers, and relays the stale row. A store would have dropped it (500 < 1000).
+
+   Servers with stores behind S drop the stale row themselves, so the damage is S's own view and, for a mode key, the live mode of S's own users. That is the case the table was added to prevent. Only keys written with an uppercase letter are affected.
+
+   Fix: fold the key when looking up and when storing (`db_casefold_bytes` for both halves, in place of the hand loop). Test: `metadata_memory_stamp_take("ann","Avatar",&later)` and then `("ann","avatar",&earlier)` must return 0.
+
+2. **A store that opened and then fails still drops the row, relays nothing and logs nothing.**
+   `ircd/m_metadata.c:3417-3419`; pinned by the test `with_a_store_the_merge_decides` ("a store error relays nothing").
+
+   `metadata_account_merge` returns -1 when the clock read fails or the write fails (`metadata.c:919-921`, `:929-933`). The handler then returns with no relay and no log line of its own (I did not check whether the db layer logs the error itself). This is the other half of M8's title, "without a *working* store": a hub whose disk fills, or whose store goes read-only after a write error, cuts account metadata off for everything behind it just as the hub whose store failed to open did, and nothing in the log says so. The PR says this is unchanged on purpose.
+
+   The read-marker handler already does the opposite in the same situation: `ms_markread` on a storage error relays and logs "relayed, not applied here" (`m_markread.c:585-593`). The limit check in this very function also relays what it does not apply ("a limit check must never suppress the relay", `:3363-3379`).
+
+   Scenario: A, L and B in a line, L's metadata store returns write errors. A user on A sets a key. On L the LWW takes the row, the put fails, the merge returns -1 and the handler returns. B never gets the row, and L logs no warning.
+
+   Suggested: on -1, relay the row unchanged (receivers judge it by their own stores) and warn once per link, as `mdsync_limit_notice` does. If the drop stays, it needs at least a bounded warning, so that the failure can be diagnosed without debug logs. The assertion in `with_a_store_the_merge_decides` changes with it.
+
+3. **The pre-login leftover is closed for a client of ours only.**
+   `ircd/metadata.c:3412` (wrapper passes `MyConnect(cptr)`), `:3433`; `ircd/m_account.c:269-272` (the `MyConnect(acptr) &&` term), `:544`; `ircd/s_user.c:3824`.
+
+   With no store, a remote user's memory is kept on every account attach. That is right for an N introduction (its memory then holds only what the N gave it). It is not right for a login or an account switch that reaches this server later:
+   - Remote user u sets `avatar` while not logged in. The `!sessid` form puts it in this server's memory of u (`m_metadata.c:2914`). u then logs in; `AC R` arrives; `scrub` is 0; the pre-login key stays. Every server with a store replaced u's memory with the account's rows, so this server alone still shows the pre-login key. This is the leftover M8 names, for a remote user.
+   - Remote user u, logged in as A, re-authenticates as B (`SASL_REAUTH any`; `AC M` from u's own server). `scrub` is 0, so this server's memory of u keeps account A's rows, private ones included. A private entry is viewable by any client logged in to the owner's current account (`metadata.c:4404`), so a local session of B can now GET account A's private keys from u. The reach is low (it needs a storeless server and `SASL_REAUTH any`), but it is a row shown to an account it does not belong to.
+   - The memory ceiling (`metadata_account_memory_keys`) counts those leftover keys as the account's.
+
+   Suggested: scrub on whatever changes the account's identity, whoever's client it is: `AC R`, legacy `AC`, the `+r` stamp on a registered client, and `AC M` from the user's own server. Keep memory only for the N path (`register_user`) of a remote client and for the services rename. In `ms_account` that is the existing expression without the `MyConnect(acptr) &&` term. `services_reply_cmocka` then wants a remote-user R case.
+
+Minor:
+- `ircd/m_metadata.c:3409` (`merge_rc = 1` for every live row): with no store, a row that changes nothing is announced again. With a store, a row of the same value and visibility under a newer stamp returns 2 and is relayed silently. Storeless it is always 1, so a client elsewhere re-sending an unchanged value (many do at connect) produces a METADATA line to every subscriber on this server each time. The delete path already consults memory (`metadata_account_live_vis`); the live path could compare the memory entry's value and visibility the same way. It matches what the unstamped `*account` branch does, so it may be accepted as is.
+- `ircd/m_metadata.c:3179` (`<= 0` drops) against `md_lww_take` (`metadata_lww.c:266-283`: a live row beats a tombstone, the larger value wins): on equal stamps the table drops where the store has tie rules. Reachable with stamp 0.0.0, which is what a storeless server bursts for every key (`s_serv.c:630-642`) and what a never-stamped stored row reads as. The first 0.0.0 row of a key is taken; a second with another value is dropped where every store would settle on the larger value. Low reach.
+- `ircd/m_metadata.c:3674-3680` (`*account`), `:3813` with `metadata.c:2496` (nick form for a logged-in target): the unstamped forms do not note a stamp. With a store both stamp the write at receipt, so an older `=account` row arriving later loses. Storeless, memory is changed but nothing is noted, so that older row is taken, applied and relayed. Both forms come from legacy senders only.
+- `ircd/m_metadata.c:3105-3109` (insert at the head of its list), `:3125` (the head is the victim): when several accounts tie for the most keys, the victim is the one added last. In the degenerate case of a full table of one-key accounts, each new account's entry is evicted by the next new account and the 65535 oldest entries are never evicted, so the entries most likely to be needed (recent writes) are the ones lost. It needs 65536 noted keys, and the PR lists eviction as a known limit. Inserting at the tail would make it oldest-first.
+- Plausible, not confirmed (I did not trace the purge conditions): table entries never age, and a store's tombstones do. A store purges a tombstone after `METADATA_TOMBSTONE_TTL` (30 days) and then takes an older live row of that key. The table keeps the delete's stamp for the life of the process, refuses that row and does not relay it. The two sides of a long-running storeless hub could then differ on a resurrected key.
+- Tests. `md_nostore_cmocka` runs the real `ms_metadata` and the real stamp table, and its first case would fail without the handler change. It stubs `metadata_account_memory_keys`, `metadata_account_live_vis` and `metadata_stamp_seen`, so the real memory walk (`metadata_sync.c:227`) has no test. Nothing checks that the real `metadata_account_write` notes its stamp; the test calls the table directly to stand in for it. The prereg case uses a fake store answering 2, not `nostore_store`. Cases worth adding: key spelling (finding 1), an equal stamp with a different value, a remote user's `AC R` (finding 3), an unchanged value under a newer stamp. A bed run with one hub pointed at an unwritable `METADATA_DB` would show the relay end to end.
+
+**Open, not decided yet:**
+- **Stamp table, or a plain relay.** The brief asked for "apply to memory and relay unconditionally". The PR adds about 170 lines and two bounds to judge rows first.
+  - Table, as built: a stale row at relink does not overwrite this server's memory or flip its users' modes. It costs the code, the bounds, and the ways it differs from a store (finding 1 and the equal-stamp, unstamped-form, eviction and ageing points above).
+  - Plain relay: far smaller. A stale burst row is then applied to memory here and, for a mode key, changes the live mode of this server's users, which goes out as a MODE to the whole network. Servers with stores are unaffected either way, since each judges by its own store.
+- **Whether a storeless server's burst should carry the table's stamps.** Catch-up through a storeless hub stays open, as the PR declares. L never pulls (`metadata_sync.c:1094`, `:1237`) and answers a pull with only `MD . <seq>` (`:836`, `:884`). Pulls are hop-local, so after a split heals at L, B's sweep learns nothing from the A side, and B counts those accounts as pulled. L's burst does carry the rows it now holds in memory, but at stamp 0.0.0 (`s_serv.c:630-642`), which loses to any stamped row B already has, so a key that changed on the A side during the split stays old on B until it is written again. L now knows the real stamps, from the table, and still bursts 0.0.0. The options: (a) leave it as declared; (b) burst each key under the table's stamp when it has one: small, and it heals online accounts at relink; (c) answer pulls from memory plus the table; (d) have the answer say "no store here", so the requester does not count the account as pulled. (b) to (d) are follow-up work, and (d) is a wire change.
+- **Whether a storeless server should pull at attach.** It can now take rows without a store, so a pull would fill a local client's memory, which login empties and nothing refills. The cost is pull traffic at every login, and each answer relayed once to the other links, where it is dropped as not newer.
+
+I have not settled any of these; your view is welcome.
+
+**Not this PR:** a storeless restart seeds the HLC from the wall clock only (there is no store to seed from, and the table is empty), so a write in the first seconds after it could be stamped below a row taken before the restart if the HLC had been running ahead. I did not trace this.
+
+
+================================================================
+#347 metadata: take a fast peer's row, and let a local write still beat it
+head: fix/md-stamp-reference-clock 8856c2ec8eb34360f134cd2f381e986c466848c9
+
+--- review by MrLenin [COMMENTED] 2026-12-09T21:48:13Z on commit 8856c2ec8eb34360f134cd2f381e986c466848c9
+
+Reviewed at 8856c2ec on top of b51f53a8. On its own it builds without warnings and every CMocka suite passes; merged onto the current tip (27f4bcf3) it builds and passes too. The findings below come from reading the code; nothing was run on a live server. Line numbers are in this PR's tree.
+
+**Ready with fixes.** The M5 part holds. With the brief's numbers (P 50 s fast, A adopts it and stamps a write at wall_A + 50 s, B 15 s behind A): B reads the row 65 s ahead, `md_row_from_future` takes it (`metadata_lww.c:186`, 65000 <= 2 x 60000), `md_hlc_adopt` refuses that time for the HLC at the 1x bound so B's clock stays at its wall clock, and the row is stored under its own stamp and relayed (`m_metadata.c:3269`); a write on B afterwards is stamped by `md_stamp_beat` (`metadata_sync.c:300`) at (T, l+1, B), which A and every server holding the row take. The order stays total: `md_stamp_cmp` and `md_lww_take` are unchanged, a beat stamp is an ordinary stamp, and I found no arrival order that leaves two servers with different winners when every server takes every row. No wire change.
+
+**Merge note:**
+- With #350: this PR takes rows up to twice the forward bound ahead, while a CLEAR floor keeps a 1x margin and is not a row a local write can beat. #350 routes both receivers' clock check through its own `md_row_too_far` (1x, `md_stamp_ahead`). Whichever lands second must keep 2x for rows and decide the bound for a received floor: a floor taken past 1x is ahead of the local clock, so local writes after it are stamped below it and converted by peers (#350's message names this). A received floor wants the 1x check, or a beat past the floor.
+- With #346, plausible, not confirmed (read from #346's message only): #346 keeps a stamp per account key in memory on a storeless server, and this PR leaves a server with no store stamping bare. After both, a storeless server's write over a far row is stamped below it.
+
+1. **The CLEAR floor's 60 s margin no longer covers the clock lag this PR admits.**
+   `include/metadata_lww.h:194-217` rewrites the margin's justification, and `MD_FLOOR_MARGIN_MS` stays 60000. The floor is raised from the HLC (`m_metadata.c:1480`, `:1555`), which may be 1 x bound ahead of the clearing server's wall clock, while a writer within 1 x bound of that wall clock stamps from its own. Two servers that now exchange rows can have HLCs up to 2 x bound apart; the margin is 1 x.
+
+   Scenario, with the brief's numbers: P 50 s fast, A adopted it (HLC = wall_A + 50 s), B 15 s behind A, and B's HLC is its wall clock (A's time reads 65 s ahead and is refused for the HLC, `parse.c:2516`).
+   1. t0: CLEAR on A. Floor F = wall_A + 50 s.
+   2. t0 + 3 s: a user on B sets a key. Stamp = wall_A - 12 s.
+   3. At A (`m_metadata.c:3186` / `:3354`): `in.st.ms < F - 60000` (wall_A - 12 s < wall_A - 10 s), so the row becomes a tombstone at F, sent to every link, B included.
+   4. B takes the tombstone (65 s ahead, inside 2x). The key set after the CLEAR is deleted on every server.
+
+   The window is the HLC lag less 60 s: 5 s here, up to 60 s at the 2x edge. Before this PR step 3 happened too, but B refused the tombstone and the two sides disagreed; now they agree on the wrong outcome. This is from reading, not from a run.
+
+   The ways to close it are under "Open" below. If the margin stays as it is, the comment above it should not claim cover the margin does not give.
+
+2. **The -R wipe is redesigned, which is a second subject and changes behaviour on a healthy network.**
+   `ircd/metadata.c:1562-1585`, `:1639`, `ircd/channel.c:5383-5393`.
+
+   Before, every stored row got a tombstone at this server's HLC now, under its own node. Now the tombstone is node 0, at the later of the row's successor and the wall clock less the accepted skew, which is at least 60 s.
+   - The cost with healthy clocks: a version of a key written on a split server in the 60 s before the -R now beats the tombstone at the next +R and comes back on every server. Before, it lost. The commit message says so; nothing in M5 asks for it.
+   - What it buys (a write made after -R on a slower server no longer loses at the next +R) is a real defect that predates the PR, but it is not M5.
+   - M5 needs only that the tombstone beat a far row: `max(HLC now, row's successor)`, which the deauth wipe in the same function does (`at_rows == 0`).
+   - Next to a fork server one release older, that server's -R tombstone (its HLC now, its own node) is newer than this build's and wins when the two are exchanged, so a write made after -R on a slower server can still lose at the older server's next +R, as today.
+   - Also bundled: a storeless server now clears channel memory at -R (the base returned early, `channel.c:5377` at b51f53a8).
+
+   This half has no bed test, and it interacts with STALE_AFTER and the tombstone lifetime (`:1572-1581`). Whether it stays in this PR is under "Open" below.
+
+Minor:
+- One write mints a stamp twice. On an unregistered channel `metadata_channel_write` mints at `ircd/metadata.c:3794` and again inside `metadata_account_stamp_next` (`:883`, called at `:3807`); the second always wins, so the first is dead and the HLC ticks twice per SET. The same shape: `ircd/metadata_sync.c:269` then `:301` (value unreadable); `ircd/m_metadata.c:1438`, where the user-CLEAR probe mints one stamp per key and throws it away before each delete mints its own; and the -R wipe, which reads `hlc_wall_clock_ms()` once per row inside its loop (`ircd/metadata.c:1570`), so one -R's tombstones can straddle a millisecond, while `:1535` mints an HLC stamp the -R path never uses. No ordering harm, only a wasted logical tick per write. Fix: split `metadata_account_stamp_next` into a read of the stored stamp (no mint) and `md_stamp_beat` on the stamp the caller already holds, and hoist the wall reading and the skew computation out of the wipe loop.
+- `ircd/metadata.c:781-791`: a restart still jumps the clock a full bound ahead for a stored far row. A newest stored stamp past the bound moves the HLC to now + bound. Before this PR that needed a store written under a wrong clock; now a row taken between 1x and 2x is stored by design, and a restart while it is still more than 1x ahead puts this server's stamps and message times 60 s ahead, which every peer within the bound adopts. The live path refuses the same time for the HLC. The move is no longer needed, since a write to such a row is beaten past it. Suggested: leave the clock where it is when the newest stamp is past the bound.
+- Two ways a key becomes unwritable for good.
+  - An undecodable clock row: `metadata_clock_get` returns -1, so `metadata_account_write` (`metadata_sync.c:300-306`), `metadata_account_set_ts` (`metadata.c:807`), the unregistered-channel write (`:3807`) and the wipe (`:1596`) all refuse; the merge already refused, and the tombstone purge skips it. Before, a local write overwrote the bad clock row. Now nothing can, and every SET of that key on that server answers INTERNAL_ERROR. Suggested: treat an undecodable clock (not a failed read) as no clock, with a log line.
+  - With `HLC_MAX_FORWARD_MS 0`, a peer row stamped `4102444800000.65535.n` is taken (`md_row_from_future` passes `ms == MD_STAMP_MS_MAX`), and no write, CLEAR or wipe can ever beat it, on any server. Before, bound 0 refused every future stamp, so this was unreachable. It is not in Known limits. Suggested: refuse at receipt a stamp with no successor, the condition `md_stamp_beat` already fails on, so that every row taken from a peer can be beaten.
+- Plausible, not confirmed: `ircd/metadata_lww.c:194-209`, a beat stamp is derived from the replaced row, not from the clock. HLC stamps are unique per server; `(prev.ms, prev.logical + 1, node)` is not, if the server loses its own row and meets the same far row again (an unregistered channel's memory after a restart and relink inside the 2-minute window, a TS-lost forget). Two different values under one stamp still converge on the larger value, except for visibility: the brief's smaller item "an exact tie ignores visibility ... needs one server to mint the same stamp twice (not verified to happen)" now has a route. Fixing that item (a tie-break on visibility) settles it.
+- A new variant of the receive drop. A server that took a far row stamps its own writes to that key at the row's time, so a peer that could not take the row (a healthy server whose clock is too slow for it, or a fork server one release older, which keeps the 1x check) also refuses those writes until its clock allows, at most 60 s when the two are within the bound of each other. The last write refused stays missing until the next write to the key, a pull (accounts) or a burst (channels). Before, that peer lost only the fast peer's rows and still received the local writes. It needs a clock fault to begin with.
+- Tests. The `metadata_lww_cmocka` cases pin the comparison and would fail on the old code, and `a_local_write_beats_a_row_from_a_fast_peer` fails without the beat. That case does not assert that the HLC stayed put after the far row; `metadata_stamp_now().ms < far.ms` would. Not covered: `metadata_account_write` (`metadata_sync.c`), the client SET path for account keys, which is only stubbed in other suites; the two receivers (nothing drives `ms_metadata_stamped` with a 65 s row and checks take plus relay); user CLEAR and channel CLEAR over a far row; `metadata_clock_seed` with a stored row between 1x and 2x; a three-replica case (a far row, two concurrent beats, all arrival orders). The brief's bed test (libfaketime on two servers of a chain) and any mixed-build run are absent. The comment in `a_write_after_a_wipe_survives_the_next_registration` ("the wipe leaves no tombstone") describes an earlier round; the wipe now leaves one.
+
+**Open, not decided yet:**
+- **The -R wipe: keep the redesign here, or split it out** (finding 2). (a) A tombstone at the HLC now, as before, beaten past a far row: it wipes everything written before the -R, and costs a write made after the -R on a slower server. (b) This PR's tombstone: the reverse, and versions from the 60 s before the -R survive. (c) Keep (a) in this PR and take (b) as its own PR with a bed test.
+- **The floor margin** (finding 1). Leave it at 1x and list the window under Known limits; or make it 2 x 60 s, which gives up more (a key this server never held, written up to 120 s before the CLEAR, survives); or raise the floor from the wall clock, as the -R wipe does, in which case 1x is enough.
+
+I have not settled either; your view is welcome.
+
+**Not this PR:** a row refused by clock is not relayed and never re-sent. At 2x that is rarer, not gone: a chain whose end-to-end spread exceeds 120 s still loses rows behind the refusing hop. A refused row could mark its account or channel for a pull from that link once the clock allows. M5 does not ask for that, but the divergence left after this PR all comes from there.
+
+
+================================================================
+#348 metadata: every pull asks for read markers
+head: fix/md-markers-every-sweep ebc53953a59cf9f2ce99a8ef1a309d318fca42ce
+
+--- review by MrLenin [COMMENTED] 2026-12-09T21:43:39Z on commit ebc53953a59cf9f2ce99a8ef1a309d318fca42ce
+
+Reviewed at ebc53953 on top of 4e90533d, the head of #344, which this PR sits on; only its own commit was reviewed. As posted it builds without warnings and every CMocka suite passes; merged onto the current tip (27f4bcf3) it builds and passes too. The findings below come from reading the code; nothing was run on a live server. Line numbers are in this PR's tree.
+
+Ready with fixes. It closes M2. In a chain A-B-C with markers set on C while B-C was split, B's sweep at the relink now asks C for scope `A` for the account attached on A (`ircd/metadata_sync.c:1213`; it was `R`). C answers its rows and then one `MR` line per marker, and B stores each newer one and relays it to A (`ircd/m_markread.c:576-584`). For an account that is offline at the relink and logs in on A later, A asks B for `A`, and B, seeing the remote attach, now asks C for `A` too (`ircd/metadata_sync.c:1124-1128`). Recording an account as pulled when its batch is sent (`:1213-1219`) and the two-pass queue build are sound, and the relay of a taken marker cannot echo. There is no wire change: an older answerer already serves `A`, and an older requester in the middle still asks `R`, so markers stop at it and nothing breaks, as the PR says.
+
+**Merge note:** this lands after #344. #349 reworks the same answer path; I have not checked whether it bounds the marker walk of finding 1.
+
+1. **Every pull now runs the answerer's read-marker walk, which has no visit cap.** `ircd/metadata_sync.c:837-852`, `:706-741`; `ircd/metadata.c:1211-1267`. For scope `A`, `mdsync_answer_pull` calls `metadata_readmarker_foreach`, which visits every marker the account has. `mdsync_marker_cb` always returns 0, so nothing stops the walk (rows have `MDSYNC_MAX_VISIT`, markers have no such cap), and once 256 markers are kept each newer one shifts up to 255 structs of about 230 bytes. The number of markers an account can store is not bounded either: `m_markread` accepts any target up to `CHANNELLEN` without checking that it exists (`ircd/m_markread.c:383-393`, `:442`), and markers never expire.
+
+   The walk predates this PR, but until now only the direct neighbours of the user's own server ran it, once per login. With this PR every server asks every direct link for `A` on every login, so a hub with ten links answers ten times, and every sweep batch runs the walk for 16 accounts.
+
+   Scenario: an account stores 20,000 markers over time, one `MARKREAD` each to arbitrary targets, with timestamps rising in target order. Each of its logins then makes every server walk 20,000 rows per link, with up to about 59 KB of copying per row, on the main loop, and this can be repeated once per 60 s per link. The size of the stall is an estimate; it has not been measured.
+
+   Fix: give the marker walk a visit cap as the row walk has (stop and log), or cap the number of markers an account may store. Either can land ahead of this PR as a change of its own.
+
+Minor:
+
+- `the_sweep_asks_for_markers_too` (`ircd/test/mdsync_pull_cmocka.c:267-290`) passes without the fix. Its one account belongs to a local client, which the base also asked at `A`. The behaviour is in fact covered by `the_sweep_notes_a_batch_as_it_goes` (`:293`), whose first batch must hold remote accounts beside the local one in an `A` request; on the base that batch would be `? 1 A ann` alone. Either make the account in the first test remote or drop the claim from its comment.
+- `ircd/metadata_sync.c:1048`: every writer of the pull table now records `A` and every reader asks about `A`, so the record's `scope` field and the cover rule are dead. This is not a bug; it can go when convenient.
+- The new cases test the asking side. The receive side (a marker taken from a pull answer is relayed onward) rests on existing `ms_markread` behaviour, and the brief's end-to-end scenario (chain, split, `MARKREAD` on C, relink, check A) is not part of this PR.
+
+**Open, not decided yet:** how wide the `A` pull should be. The brief offered "the sweep asks `A` for every attached account"; the PR also makes every attach pull ask `A`.
+
+- Every attach pull and the sweep, as in the PR. This also closes the case of the account that is offline at the relink. The cost: every login makes every server pull `A` from each of its direct links, about two answers per link network-wide, each with up to 256 `MR` lines per account on top of the rows, and each receiver does one store read per `MR` line and drops what is not newer. The 60 s window is the only limit on how often one account's logins can trigger these answers.
+- The sweep only. This is cheaper per login. For an account offline at the relink, a marker set on the far side during the split by a client that has since left stays there until it changes.
+- `A` only on the link toward the user's server. The PR body names this option and what it misses.
+
+The PR proposes to settle this by measuring on the multi-server bed. I have not decided; a view on it is welcome.
+
+**Not this PR:**
+
+- An account introduced by a link's burst is pulled only from that link (the attach is skipped mid-burst and the sweep asks the bursting link alone), so a third server's split-era markers for it wait for its next attach. This is the same shape as M3, for rows and markers alike.
+- A hop without a working metadata store never pulls at all (`mdsync_link_eob` and `mdsync_on_attach` return early). That is M8.
+- Markers beyond the newest 256 are still cut without notice (M1; #349 pages rows only).
+
+
+================================================================
+#349 metadata: a pull answer cut at its row cap is resumed
+head: fix/md-pull-resume 8635528cdb4806f94c7681a8bea2d41d854a53e7
+
+--- review by MrLenin [COMMENTED] 2026-12-09T21:43:42Z on commit 8635528cdb4806f94c7681a8bea2d41d854a53e7
+
+Reviewed at 8635528c on top of b51f53a8. On its own it builds without warnings and every CMocka suite passes; merged onto the current tip (27f4bcf3) it builds and passes too. The findings below come from reading the code; nothing was run on a live server. Line numbers are in this PR's tree.
+
+Ready with fixes. It closes M1 for the end-of-burst sweep and for an account a server has never held. Traced with a fresh server S linked to H and an account `bob` with 300 stored rows on H: if `bob` is attached at link time, H answers the newest 128 and `MD . 1 bob`, S asks `MD ? 2 R bob +` and then asks on from each `+<key>` end line until a bare one, and all 300 rows arrive before the sweep sends its next batch. If `bob` logs in later and S has never held a row of his, the attach pull is paged the same way, and so is a pull back for a CLEAR floor. A names answer cut at the visit cap is marked cut and its pages go by key, so the visit cap no longer hides rows. One release of skew works in both directions and degrades to today's behaviour: at b51f53a8 `ms_metadata_pull_end` reads `parv[2]` only and `md_pull_parse` ignores `parv[5]`, and the resumed ask goes only to a link that has sent a mark. A stock server never sees any of the three forms. No memory-safety bug was found.
+
+**Merge note:**
+
+- #345 arms the sweep's deadline at the end of the batch path of `mdsync_eob_send_next`, and this PR's resumed ask returns before that point. Merged as they stand, the deadline is not armed for a resumed ask: it runs on the previous batch's deadline, an expiry would pass over an ask that is being answered, and the late end line's mark would be dropped as stale. #345's `mdsync_eob_end` would also need to clear `eob_resume_count`. Without #345, a resumed ask that is never answered stalls the sweep, as a batch does today (M6).
+- #344 keys the pull record by (link, account). `fresh_at` lives in that record and `mdsync_note_row` finds it by account alone, so whichever of the two merges second has to say whether "fresh" is per account or per link.
+- #350, plausible, not confirmed: a relayed floor stores `$cleared` on every server, which makes `mdsync_holds_rows` true on a server that holds nothing else of the account, so its later attach pull is not paged. It depends on how the two are merged. #350's test also calls `mdsync_answer_pull` with five arguments, and this PR adds the `resume` argument.
+
+1. **The requester follows every cut mark, with no check that it asked, that the key moved, or how many pages it has asked.** `ircd/metadata_sync.c:1617-1645` (`mdsync_on_pull_cut`), `:1366-1377` (`mdsync_eob_send_next`).
+
+   In the attach form (seq 0), `:1640` skips an account only when there is no key (`!resume && ...`). Any `MD . 0 <acct> +<key>` from a direct IRCv3-aware link makes this server send `MD ? 0 R <acct> +<key>`. In the sweep form, `:1621-1631` takes a mark whenever the sequence number is the outstanding one, and `:1366` then asks it before the next batch. The entry that was asked is popped before the ask, so nothing remembers which account and key are in flight.
+
+   Scenario: a peer answers `MD ? 9 R bob +k1` with `MD . 9 bob +k1` (the same key), or names a different account each time. The sweep asks again under seq 10, 11, ... for the life of the link. Its remaining batches are never sent, so every account later in the queue is never swept, and `eob_queue` is held until the link dies. For seq 0 the two servers exchange one ask and one page of up to 128 rows per round trip without end.
+
+   This PR's own answerer always moves the cursor (`:861`), so it takes a peer whose walk differs or is faulty, and the cost is one ask out per line in, with no amplification.
+
+   Fix: keep the account and key of the ask in flight (per link for the sweep; in the pull record or a small per-link ring for seq 0). Take a new mark only for that account and only when `strcmp(new, asked) > 0`; log and stop otherwise. A peer that keeps moving the key is the third open point below.
+
+2. **An attach pull never pages an account this server holds in part.** `ircd/metadata_sync.c:1274` (`fresh`), `:1221-1229` (`mdsync_holds_rows`), `:1640-1642`.
+
+   "Held" means any stored row: a tombstone, the account's `last_present` row (written by `account_conn.c:343` when its last connection leaves), or its `$cleared` floor. So "fresh" is true only for an account this server has never seen attached, and outside the sweep M1's "older live rows arrive only when they change again" still holds for every server that is not empty for the account. Three ways to get there:
+
+   - The rollout. S pulled `bob` (300 stored rows on H) before this PR and holds the newest 128. Both servers upgrade while `bob` is offline, so no sweep covers him (the sweep walks attached accounts only). `bob` logs in on S: `mdsync_holds_rows("bob")` is 1, `fresh` is 0, H answers the newest 128 and `MD . 0 bob`, and `:1640` skips him. The 172 older rows stay missing on S until a relink happens while he is attached, or the rows change. Any server that linked after an account had passed 128 rows is in this state for that account.
+   - The brief's bed test with the user gone at the relink. C is split; a user on C writes more than 128 rows and quits; at the relink nobody is attached, so there is no sweep. The user logs in on A, a direct neighbour of C. A holds older rows of the account, so the cut answer from C is not paged, and the rows past the newest 128 never reach A.
+   - A staggered deploy. S runs this PR and its hub does not yet. Every account S first sees is answered cut with no mark; S now holds rows of it; after the hub upgrades, S's attach pulls of those accounts are never paged.
+
+   The PR states its reason: an account past 128 rows is cut at every pull, and the requester cannot tell whether it misses any. With the default cap of 20 keys an account passes 128 rows only through tombstones (30 days) or uncapped key classes (`draft/persistence/`, mode-synced). What to do here is the first open point below.
+
+3. **`a_malformed_mark_asks_nothing` cannot fail.** `ircd/test/mdsync_resume_cmocka.c:297-313`. Every call passes seq 7 while `cli_serv(&link_)` is NULL (`setup`, line 179, zeroes the link). `mdsync_on_pull_cut` returns at `metadata_sync.c:1621` (`!st`) for any input, well-formed or not, and with a sweep state it would only push to the stack, never send. `n_sent == 0` holds with every validation removed. Fix: call with seq 0 on accounts noted fresh, so that a well-formed mark would send, or set up `sweeping()` and assert `st_.eob_resume_count == 0`.
+
+Minor:
+
+- The 300 s note (`ircd/metadata_sync.c:744`, `:1138-1147`, `:1070-1073`, `:1241`). If `MD . 0 <acct>` arrives later than `MDSYNC_FRESH_WINDOW`, `:1640` skips it with no log; by then the answer's rows are stored, so the next attach is not fresh either and the account stays cut until a sweep covers it. `mdsync_note_row` adds a pull-table entry for every account whose first row arrives from a link (`:1241`), so the 4096-slot table fills from row traffic, not only from attach pulls; a full table is wiped (`:1070`), which drops every pending fresh note and the 60 s de-duplication. The note is not cleared when paging ends, and an attach inside the window renews it (`:1274` reads a live note as "fresh", `:1297` stamps it again), so an account past 128 rows whose client reconnects every one to five minutes is paged in full from every direct link at each reconnect. Fix for the last: renew only when `mdsync_holds_rows` is 0 or the note came from `mdsync_note_row`, or clear the note when a chain ends with a bare end line.
+- A store error in the new walk reads as the end of the rows (`ircd/metadata.c:1122-1123`, `:1168-1170`). The results of `db_iter_seek` and `db_iter_next` are ignored, so on an error a resumed answer ends with a bare `MD . <seq>` and the requester stops paging; `mdsync_holds_rows` reads "holds nothing". The old two-pass walk behaves the same way, but here the end line is what tells the requester it is complete. Fix: stop on any result other than `DB_OK`/`DB_NOTFOUND` and return -1, and have `mdsync_answer_resume` log it.
+- `mdsync_note_row` walks the store for every stamped row of an account already held (`ircd/m_metadata.c:3161` -> `ircd/metadata_sync.c:1238` -> `:1225`). For an account that is held and not noted fresh, each received row opens two RocksDB iterators, seeks both and does one point read, before the merge does its own reads. A sweep answer is up to 16 x 128 rows, and every live relayed write pays it too. The cost has not been measured. Fix: decide from the row's own key first (the merge already reads it; a hit means "held") and walk only on a miss.
+- `mdsync_link_eob` resets the queue fields but not `eob_resume_count` (`metadata_sync.c:1537-1540`), so entries left by an abandoned sweep are asked first by the next one. Resumed asks do not count in `eob_requests_sent`, so the completion line understates the requests (`:1366-1377`, `:1383-1385`).
+- The requester logs nothing: not that it paged an account, not how many pages, not that it skipped a cut. With production logging, "why does S lack rows of bob" can only be answered from the answerer's cap warning. One `L_INFO` per paged account, or counts in the sweep's completion line, would do.
+- `ircd/metadata.c:1109-1111` builds the seek key by hand (fold, separator, fold). Both parts are folded, so the range is right; `build_lmdb_key(seek, sizeof(seek), account, after)` yields the same bytes and keeps to the rule of calling the builder.
+- `doc/readme.features:3189` still tells operators not to raise `METADATA_MAX_KEYS` until every server "pages and fingerprints". This PR pages and does not fingerprint, and leaves the line as it is. The wire forms are documented nowhere in the repository.
+- The comment on `mdsync_resume_walk.last` (`metadata_sync.c:807`) and the test name `the_cursor_is_a_key_sent` say "sent"; the cursor is the last key walked that can be one, sent or not.
+- Plausible, not confirmed: if a stored key were not in folded form, the answerer's seek folds the cursor again (`metadata.c:1111`) and lands past it, skipping the keys between the two spellings. Rows would be lost; there is no loop. It applies only if the casefold rewrite left such rows.
+- Tests worth adding: `ms_metadata_pull` and `ms_metadata_pull_end` themselves (the sixth parameter, a parameter that does not start with `+`, a mark with and without a key, the old forms); `mdsync_on_attach` deciding `fresh` (no row; rows that came ahead of the N), which is tested only through its helpers; the requester given the same cursor twice, or a 17th cut account; the walk with a cursor key that is a tombstone only, and with a store error in mid-walk. The brief's bed scenario (200 keys during a split) and a test with the two sides on different builds, which the ground rules ask for on every wire change, are not in the PR; both would live with the bed tests, not in this repository.
+
+**Open, not decided yet:**
+
+1. Attach pulls of an account held in part (finding 2). As written: no extra traffic, and such accounts heal only at a relink while attached. Page every cut attach pull: closes it, and every attach of an account past 128 rows re-sends all its rows from each direct link (60 s de-duplication). Let the requester tell whether it lacks rows, by a row count in the mark or a fingerprint in the ask: closes it without the re-send, at the price of a further wire change.
+2. Read markers past 256. Leave them (the oldest are the ones cut), or page them too, which needs a marker cursor and a wire form.
+3. A bound on pages. There is none today, and tombstones have no per-account cap, so one account can make every relink sweep carry all of them, in both directions, on every direct link. A per-account or per-sweep budget stops a peer or a tombstone-heavy account from holding a sweep, at the price of leaving such an account cut.
+4. The 300 s note. Keep it, or tie the note to the request and drop it when its end line arrives: no window then, but seq-0 answers carry no request identity today.
+5. Which pull form stays. An unshipped branch of mine pages the same pull with other forms: a line of its own, `MD + <seq> <acct> <key>`, says that more remains, and `MD ? <seq> R <acct>=+<key>` asks for the next page. It is the first of three releases toward a pull that compares fingerprints. The two sets of forms do not collide: this PR's resumed ask has a sixth parameter and no `=` in the fifth, and the marks differ in kind (fields on `MD .` against a separate `MD +` line). That branch only answers the new forms and never sends them, so alone it changes nothing on the wire. Which form stays is not decided.
+
+None of these is settled; a view on any of them is welcome.
+
+**Not this PR:** which accounts are pulled at all is unchanged, so an account nobody is attached to is still not covered (M3).
+
+
+================================================================
+#350 metadata: a CLEAR's floor goes to the other servers
+head: fix/md-clear-floor-wire a6641a95f73d41978e9a4aeb1334437fca0a2ec5
+
+--- review by MrLenin [COMMENTED] 2026-12-09T21:43:44Z on commit a6641a95f73d41978e9a4aeb1334437fca0a2ec5
+
+Reviewed at a6641a95 on top of b51f53a8. On its own it builds without warnings and every CMocka suite passes; merged onto the current tip (27f4bcf3) it builds and passes too. The findings below come from reading the code; nothing was run on a live server. Line numbers are in this PR's tree.
+
+Ready with fixes. With `METADATA_SEND_CLEAR_FLOOR` on everywhere the brief's scenario closes. In a chain A-B-C with C split, `bio` set on C and a CLEAR on A, A sends `=ann F $cleared D` (`m_metadata.c:1464-1466`), B raises the floor, and at the B-C relink B's pull answer to C starts with the floor (`metadata_sync.c:805`). C raises it and sweeps `bio` into a tombstone at F, and whether C's answer to B carries `bio` live or already as the tombstone, B ends with the tombstone and A gets it. With the flag off, which is the default, nothing is sent and the change is inert, so M4 stays open until the flag is turned on on every server. Also checked and sound: two CLEARs on different servers leave every server at the higher floor; a floor that arrives before its rows converts them on arrival and one that arrives after them sweeps them; a channel's floor for another incarnation is dropped before anything is raised or sent (`metadata_sync.c:1476`); storage is one row per account and nothing per CLEAR. A fork server one release older drops the row at `md_wire_key_valid()` with no log and no relay (`m_metadata.c:3091` and `:3271` at b51f53a8), so the floor stops at that hop, and a stock server never gets the line.
+
+**Merge note:**
+
+- #347 clashes with this in meaning, not only in text. #347 takes rows up to twice the forward bound ahead and stamps a local write past the row it replaces; a floor has no row to beat. Merged as they stand, a floor between one and two bounds ahead is either dropped at the first slow hop (if floors keep this PR's check, which is M5's failure again), or taken, and then writes made on that server for up to a minute afterwards are stamped more than the margin below it and converted on every server. The PR's known limits name this and leave it to whichever lands second. The choices are that floors keep one bound, that local writes are stamped past a floor in force, or that the margin grows to two bounds. Which of them is not decided.
+- #349, plausible, not confirmed: a relayed floor stores `$cleared` on every server, which makes #349's `mdsync_holds_rows` true on a server that holds nothing else of the account, so its later attach pull is not paged. It depends on how the two are merged. The floor line would also repeat on each of #349's pages, which stops as an equal floor, and this PR's test calls `mdsync_answer_pull` with five arguments where #349 adds one.
+
+1. **A floor that arrives does not move the clock, and the sweep's tombstones are never sent: a write made after the CLEAR can lose.**
+
+   - `ircd/metadata.c:2806-2823` (`metadata_account_floor_raise`) and `:3721` (channel) store the floor and nothing else. A taken row folds its stamp into the HLC (`metadata_account_merge`, `metadata.c:931`; channel `:3658`); a floor does not.
+   - `ircd/metadata_sync.c:1567-1577`: the sweep writes tombstones at the floor's stamp F and does not send them.
+   - `ircd/metadata_lww.c:240`: the 60 s margin guards only the conversion. It does not guard plain LWW against a tombstone at F.
+   - `ircd/m_metadata.c:3276`: a row that loses LWW is neither relayed nor answered.
+
+   Scenario: a chain A-B-Y, flag on, default bound. Y's clock is 20 s behind A's. `bio` of account ann is live on B only, under an old stamp (A and Y never got it: fresh stores, or the M3 hole).
+
+   1. ann on A sends CLEAR, and the floor F comes from A's clock. A holds none of ann's keys, so it sends no deletes.
+   2. B raises F and sweeps `bio` into a tombstone at F. Y raises F, has nothing to sweep, and its HLC stays 20 s behind F.
+   3. Within those 20 s ann on Y sends `SET bio v`, stamped W, with F - 60 s <= W < F. Y tells the client it is set and relays it.
+   4. On B the floor does not convert it (it is inside the margin), LWW keeps the tombstone at F, and there is no relay and nothing back to Y. A never sees the row.
+   5. Y shows `bio`, B does not. At Y's next pull of ann from B the tombstone at F deletes it on Y too. A write made after the CLEAR is gone.
+
+   Before this PR B held no tombstone and took the write. Two things keep it narrow today: the clearing server must hold none of the account's keys (any delete it sends moves Y's clock), and any tagged line from A's side in between, a PRIVMSG for one, moves Y's HLC as well. It gets wider once #347 lands. The same root has a second face: servers can hold different dead versions of one key (none, a tombstone at one floor's stamp, one at another's, by arrival order), so a row inside the margin wins on one server and loses on another until a pull.
+
+   Fix: when a floor is raised from the wire, fold its stamp into the HLC (`hlc_global_receive()`, as the merges do). Every write made here after the floor arrived is then stamped past it. That is also what the PR's last known limit asks for, up to one bound. Sending the sweep's tombstones would close the second face; that is the second open point below.
+
+2. **A server with no store fails a sweep, and logs it, for every account floor that passes.** `ircd/metadata_sync.c:1472-1473`: no store gives `raised = 1`. `:1497-1498` then sweeps. `:1556`: `metadata_account_foreach_version()` returns -1 without a store, so `c.failed = 1`. `:1585-1588`: an `L_WARNING` "the CLEAR floor's sweep of =acct did not finish; tried again when the floor next arrives", and a slot of the 64-entry retry ring. Every later copy of the floor "raises" again there, is relayed again, sweeps again and logs again. On a hub without a store (the M8 case) that is one misleading warning per CLEAR on the network, with no failure behind it. The unit test hides it: `without_a_floor_kept_here_it_is_relayed` sets `have_store = 0`, but the stubbed walk ignores that and returns rows. Fix: sweep only after a raise that was recorded here, not when there is no store or the store refused the floor.
+
+3. **The wire receiver and the skew have no test.** `md_floor_line()` (`ircd/m_metadata.c:3056-3093`) is the part a peer reaches, and nothing exercises it. Missing cases: a floor that is not `D`, an `=` floor naming a channel, a `%` floor without a TS or with trailing text, one too far ahead, one in a burst that lost on TS, and that `$cleared` under any other shape still fails the key check. The brief's ground rules ask for a test where the two sides run different builds; there is none, and no bed scenario on the three-server chain. Also missing: the sweep against the real store (a row older than the margin converted, one inside it kept, a server-managed key kept, and that stopping at the first tombstone misses no live row), and the no-store case of finding 2.
+
+Minor:
+
+- An account CLEAR sends its floor ahead of its own deletes (`ircd/m_metadata.c:1462-1466` sends the floor, `:1469` onward the deletes); a channel CLEAR does the reverse (`:1583-1584`). On each receiving server the floor arrives first, so the sweep walks the account's live rows and converts each one older than 60 s (reads, a store write, the client notice); then the delete rows arrive and each key is written a second time. It is correct, but it is double store work and one extra walk per CLEAR on every server, on the main loop. Fix: keep the raise where it is (the floor must be stamped before the deletes) and send it after the two delete passes. The sweep then finds only what the CLEAR did not know of.
+- A floor past its life is still sent, stored and relayed. `ircd/metadata_sync.c:805-806` sends whatever `metadata_account_floor_get()` reads; that function (`ircd/metadata.c:2791`) has no in-force check, and `mdsync_floor_receive()` has none either. A server with a longer `METADATA_TOMBSTONE_TTL` or `STALE_AFTER` (per-server settings; 0 is for ever) re-seeds a dead floor into each server that purged it, at a pull answer. Each of those stores it, relays it on and runs a sweep that converts nothing, and does so again after its next purge. A channel's dead floor is not sent (`chan_dead_find()` drops it), but one received is put, relayed, then dropped at the next lookup, so every copy is relayed. Fix: skip a floor that is not in force (`md_floor_in_force()` with the floor's lifetime) at send and at receive.
+- An account CLEAR on a server with no store makes no floor at all. `ircd/m_metadata.c:1461` (and the before-registration path, `ircd/metadata.c:3080`) raise and send only with a store, while the same server relays other servers' floors. A CLEAR issued there leaves the stale-row case as it was before this PR. A stamp is all a floor needs; it could be sent without being held.
+- "Ours goes on instead": each lower floor received makes one broadcast to every link. That is bounded by what the peer sends, but a peer that can never take the higher floor (its clock check refuses it) gets this at each of its pull answers.
+
+**Open, not decided yet:**
+
+1. The flag `METADATA_SEND_CLEAR_FLOOR`. By its own text it exists only until every server receives the row. An older receiver drops the row silently, which is today's behaviour, so the flag is not needed for safety; M4's text allows a flag with a sunset.
+   - Keep it, as written. M4 stays open until it is turned on on every server, and a CLEAR on a server where it is still off stays local. The sunset is stated (`doc/readme.features:3252-3253`) but names no release.
+   - Send from this release with no flag. Floors reach whatever is not behind an old hop. This removes the flag and the "recorded while sending was off" limit.
+   - Make it a switch, default on, that also gates receiving and sweeping. It is then a kill switch, and its sunset is a soak time.
+2. Whether the sweep's tombstones are sent. Not sent, as written: cheap, but servers can disagree on a key until a pull (finding 1, second face). Sent: one line per converted key per link from each sweeping server, with no cascade, since an equal tombstone stops. If the floor goes after the deletes (first minor point) the sweep converts little, so the cost is small.
+
+Neither is settled; a view on either is welcome.
+
+**Not this PR:**
+
+- Until an account is next attached, its floor does not cross a healed link. That is M3's shape.
+- With `HLC_MAX_FORWARD_MS` set above 60000 the constant margin no longer keeps a floor from converting a row written after it. That was so before this PR, but it now applies on every server.
+
+
+================================================================
+#351 metadata: tell opers of a server reached only through a stock one
+head: fix/md-legacy-path-notice 94323b312b0506e8fcc84a527ef05c838ee8a01d
+
+--- review by MrLenin [COMMENTED] 2026-12-09T21:43:47Z on commit 94323b312b0506e8fcc84a527ef05c838ee8a01d
+
+Reviewed at 94323b31 on top of b51f53a8. On its own it builds without warnings and every CMocka suite passes; merged onto the current tip (27f4bcf3) it builds and passes too. The findings below come from reading the code; nothing was run on a live server. Line numbers are in this PR's tree.
+
+Ready with fixes. The code is correct and bounded: one notice and one log line per direct link's end of burst, nothing per SERVER or burst line, at most five names in a buffer written with a size-limited `ircd_snprintf` (`ircd/metadata_sync.c:1392-1398`), and no state, timers or pointers kept. In the chain fork A - stock S - fork B with B linking last, B walks S at S's end of burst, finds A behind it without `v`, and notifies "1 server reaches this one only through a stock server ...: A (via S)". The stock server named is the one nearest us (`:1401-1402`); a direct stock link with nothing behind it produces nothing, and so does a fork link with only fork servers behind it. So it warns. What it does not yet do, in the topology it is for, is tell an oper which server to move.
+
+1. **In production it fires at every relink and names only stock servers, and the one server that matters is not singled out.** `ircd/metadata_sync.c:1386-1428`.
+
+   A fork server behind a stock one cannot be told from a stock one, as the PR says: the stock tree rebuilds another server's SERVER flags from the bits it knows and never passes `v` on (stock tree at 7b43ee95, `ircd/m_server.c:820`, `ircd/s_serv.c:192,239`). So the count is every non-service server behind a stock server.
+
+   In production the fork servers reach the legacy side through a stock server. On each fork server, the notice at the end of burst of the link toward the legacy side therefore counts every legacy server behind that stock server and names five, all stock. That repeats at every relink toward the legacy side for as long as the fork side is attached this way, with nothing for an oper to do.
+
+   Now the mistake the notice exists for: a converted server is linked on the legacy side. At a fork server's next relink the count is one higher than before, and the new server is named only if it is among the first five in walk order (depth first, each server's children newest first). The log line carries the same five names (`:1425-1427`), so the full list is nowhere.
+
+   Two ways to fix it:
+   - name every server in the log line (bounded by the number of servers) and keep five in the notice;
+   - report a server only the first time it is seen behind a stock server since boot (a small, capped set of names). A normal relink is then silent, and a new server behind a stock one produces one notice naming exactly it.
+
+   Whether the notice reports once per server is the second open point below.
+
+2. **A fork server that joins behind an already-linked stock path is not reported on the servers already there.** `ircd/m_endburst.c:198,235`; asserted by `ircd/test/s2s_handlers_cmocka.c:2432`.
+
+   The notice runs only for a direct link's end of burst. The fork servers already linked see the newcomer as a relayed SERVER and a relayed EB: no notice and no log line until one of them relinks. Only the new server reports, at its own uplink's end of burst, to its own opers and its own log, counting every non-service server behind its stock uplink and naming five. A newly converted server is the one least likely to have an oper on it.
+
+   The PR's known limits cover the stock-to-stock relink and the rolling upgrade, and the commit message says "the fork server beside that hub is told at its own link". The plain late joiner is the main case of M9 ("a server notice when a fork server is introduced across a legacy link") and deserves the same mention. Whether to notify at a relayed end of burst is the first open point below; with the report-once rule of finding 1 it stops being noisy.
+
+Minor:
+
+- `ircd/test/mdsync_legacy_cmocka.c:16` lists a case that does not exist: "a server joining behind a stock hub later, at its own end of burst". No test does this, and the code does not notify at a relayed end of burst. `a_server_behind_a_direct_stock_link_is_told` (`:135`) calls the direct link's end of burst a second time instead. Drop or correct the line.
+- The notice says "Metadata" for a cut that is wider. Everything gated on `IsIRCv3Aware` stops at a stock server: metadata, read markers, presence sync, history store ads (the gates in `ircd/m_endburst.c:218-230`; `sendcmdto_serv_butone_v3` in `ircd/m_markread.c`). An oper reading "gets no metadata" may rate it lower than it is. A wording change, optional.
+
+**Open, not decided yet:**
+
+1. Report at a relayed end of burst too? Direct links only, as in the PR: silent when legacy servers relink among themselves, and it misses a fork server that joins behind a stock path until a relink (finding 2). Any end of burst: covers the late joiner at the moment the mistake is made, but without the report-once rule every legacy relink would notify on every fork server.
+2. Report once per server, or at every relink? Once per server per boot makes it quiet in normal operation and exact when something new appears. It costs a small table of names, and the first link after a boot still lists the whole legacy side once.
+3. Is a notice that cannot tell fork from stock enough? Telling them apart needs something a stock server relays unchanged, which is a wire convention, or an operator-supplied list of the legacy servers, which is a setting that would need a sunset (the last legacy server leaving).
+
+None of these is settled; a view on any of them is welcome.
+
+**Not this PR:** the second half of the brief's fix for M9, the topology rule in the routing plans, is outside this repository, as the PR says.
+
+
