@@ -3396,18 +3396,16 @@ void metadata_load_account(struct Client *cptr, const char *account)
               (void *)cptr, account ? account : "(null)");
     return;
   }
-
-  /* Clear any existing in-memory metadata: the keys set before login are
-   * not the account's, store or no store (M8). */
-  free_entry_list(cli_metadata(cptr));
-  cli_metadata(cptr) = NULL;
-
   if (!metadata_lmdb_is_available()) {
     log_write(LS_DEBUG, L_DEBUG, 0,
               "metadata_load_account: LMDB not available for account '%s' (%C)",
               account, cptr);
     return;
   }
+
+  /* Clear any existing in-memory metadata */
+  free_entry_list(cli_metadata(cptr));
+  cli_metadata(cptr) = NULL;
 
   /* Load from LMDB */
   list = metadata_account_list(account);
