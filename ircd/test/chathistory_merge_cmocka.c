@@ -61,6 +61,7 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <setjmp.h>
+#include <limits.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -570,6 +571,119 @@ static void test_children_wanted_cuts_at_newest_unreceived(void **s)
   assert_null(out[2]);
   assert_int_equal(received_calls, 4);
   history_free_messages(m);
+}
+
+/* H2: the second children request.  The page's peer-only rows -- not
+ * context, not a local row, not asked about already, each msgid once --
+ * in time order whatever order they came in, cut by the same rule. */
+static int listed_x(const char *msgid, void *ctx)
+{
+  (void)ctx;
+  return strcmp(msgid, "x") == 0;
+}
+
+static void test_peer_children_wanted(void **s)
+{
+  /* peers' rows as they came: q(3.0) p(1.0) [ctx k] x(0.5, asked) l(2.0,
+   * local) p again (another store's copy) r(5.0), and m: l under another
+   * msgid (the same time, sender and text) */
+  struct HistoryMessage *peer = chain(8, row("q", "3.000", ""), row("p", "1.000", ""),
+                                      row("k", "1.500", ""), row("x", "0.500", ""),
+                                      row("l", "2.000", ""), row("p", "1.000", ""),
+                                      row("r", "5.000", ""), row("m", "2.000", ""));
+  struct HistoryMessage *local = row("l", "2.000", "");
+  const char *out[8] = { NULL };
+
+  (void)s;
+  peer->next->next->is_context = 1;
+  received_calls = 0;
+  received_always = -1;
+  received_from = 4000;                 /* rejects [p..q], passes [r, now] */
+  assert_int_equal(hm_peer_children_wanted(peer, local, INT_MAX, 0, 0, 0, NULL, listed_x, NULL,
+                                           fake_received, NULL, out, 8), 2);
+  assert_string_equal(out[0], "p");
+  assert_string_equal(out[1], "q");
+  assert_null(out[2]);
+  /* Where the page's limit cuts it: the newest 3 of x p l q r are l q r,
+   * the oldest 3 x p l. */
+  assert_int_equal(hm_peer_children_wanted(peer, local, 3, 0, 0, 0, NULL, listed_x, NULL,
+                                           fake_received, NULL, out, 8), 1);
+  assert_string_equal(out[0], "q");
+  assert_int_equal(hm_peer_children_wanted(peer, local, 3, 1, 0, 0, NULL, listed_x, NULL,
+                                           fake_received, NULL, out, 8), 1);
+  assert_string_equal(out[0], "p");
+  assert_int_equal(hm_peer_children_wanted(peer, local, INT_MAX, 0, 0, 0, NULL, listed_x, NULL,
+                                           fake_received, NULL, out, 1), 1);
+  assert_string_equal(out[0], "p");     /* max */
+  received_always = 1;
+  assert_int_equal(hm_peer_children_wanted(peer, local, INT_MAX, 0, 0, 0, NULL, listed_x, NULL,
+                                           fake_received, NULL, out, 8), 0);
+  assert_int_equal(hm_peer_children_wanted(NULL, local, INT_MAX, 0, 0, 0, NULL, listed_x, NULL,
+                                           fake_received, NULL, out, 8), 0);
+  history_free_messages(peer);
+  history_free_messages(local);
+}
+
+/* H2 fix round: the rows asked about are the rows the page keeps, picked
+ * as hm_merge picks them.  LATEST 1 from two responders: B sends the newer
+ * q first, C the older p after it; the page keeps q, and q is asked. */
+static void test_peer_children_wanted_in_arrival_order(void **s)
+{
+  struct HistoryMessage *peer = chain(2, row("q", "3.000", ""), row("p", "1.000", ""));
+  struct HistoryMessage *page;
+  const char *out[4] = { NULL };
+
+  (void)s;
+  received_always = -1;
+  received_from = 4000;
+  page = hm_merge(NULL, peer, 1, 0);
+  assert_non_null(page);
+  assert_string_equal(page->msgid, "q");
+  assert_null(page->next);
+  history_free_messages(page);
+  assert_int_equal(hm_peer_children_wanted(peer, NULL, 1, 0, 0, 0, NULL, listed_x,
+                                           NULL, fake_received, NULL, out, 4), 1);
+  assert_string_equal(out[0], "q");
+  history_free_messages(peer);
+}
+
+/* A peer's copy of a local row under another msgid takes no place of the
+ * page's: the newest 3 of p l(=m) q are all three, so p and q are asked. */
+static void test_peer_children_wanted_semantic_duplicate(void **s)
+{
+  struct HistoryMessage *peer = chain(3, row("p", "1.000", ""), row("m", "2.000", ""),
+                                      row("q", "3.000", ""));
+  struct HistoryMessage *local = row("l", "2.000", "");
+  const char *out[4] = { NULL };
+
+  (void)s;
+  received_always = -1;
+  received_from = 4000;
+  assert_int_equal(hm_peer_children_wanted(peer, local, 3, 0, 0, 0, NULL, listed_x,
+                                           NULL, fake_received, NULL, out, 4), 2);
+  assert_string_equal(out[0], "p");
+  assert_string_equal(out[1], "q");
+  history_free_messages(peer);
+  history_free_messages(local);
+}
+
+/* An AROUND page: AROUND 2 at 3.000 keeps l (the newest before) and q (the
+ * reference's millisecond), as hm_trim_around does; p and r are not on it. */
+static void test_peer_children_wanted_around(void **s)
+{
+  struct HistoryMessage *peer = chain(3, row("r", "5.000", ""), row("q", "3.000", ""),
+                                      row("p", "1.000", ""));
+  struct HistoryMessage *local = row("l", "2.000", "");
+  const char *out[4] = { NULL };
+
+  (void)s;
+  received_always = -1;
+  received_from = 6000;
+  assert_int_equal(hm_peer_children_wanted(peer, local, 2, 0, 1, 3000, NULL, listed_x,
+                                           NULL, fake_received, NULL, out, 4), 1);
+  assert_string_equal(out[0], "q");
+  history_free_messages(peer);
+  history_free_messages(local);
 }
 
 /* Every row's context range was received: nothing to ask.  The oldest
@@ -2290,6 +2404,10 @@ int main(void)
     cmocka_unit_test(test_responder_skip_keeps_redacts),
     cmocka_unit_test(test_idset_duplicates_do_not_overflow),
     cmocka_unit_test(test_children_wanted_cuts_at_newest_unreceived),
+    cmocka_unit_test(test_peer_children_wanted),
+    cmocka_unit_test(test_peer_children_wanted_in_arrival_order),
+    cmocka_unit_test(test_peer_children_wanted_semantic_duplicate),
+    cmocka_unit_test(test_peer_children_wanted_around),
     cmocka_unit_test(test_children_wanted_all_received),
     cmocka_unit_test(test_children_wanted_none_received_skips_context),
     cmocka_unit_test(test_children_wanted_max),
