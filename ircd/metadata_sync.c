@@ -632,8 +632,10 @@ static int mdsync_row_select_cb(const char *key, const struct md_version *v, voi
    * row; a key the wire validator refuses) stays here: never sent, and
    * it takes no place among the newest MDSYNC_MAX_ROWS (push-2 final
    * fix wave, M-2). */
-  if (!md_key_replicable(key))
-    return 0;
+  if (!md_key_replicable(key)
+      && !(v->tombstone && !strcmp(key, MD_KEY_CLEAR_FLOOR)
+           && feature_bool(FEAT_METADATA_SEND_CLEAR_FLOOR)))
+    return 0;   /* the floor goes too, once it is sent at all (M4) */
 
   if (a->count >= MDSYNC_MAX_ROWS && !a->capped) {
     /* Reached the first time a row arrives once the cap is already
@@ -772,59 +774,9 @@ static int mdsync_pullback_due(struct Client *link, const char *account)
   return 1;
 }
 
-/** A resumed answer's walk (M1): rows in store-key order after the
- * resume key, up to MDSYNC_MAX_ROWS sent and MDSYNC_MAX_VISIT visited. */
-struct mdsync_resume_walk {
-  struct Client *link;
-  const char *account;
-  int sent;
-  int visited;
-  int cut;         /**< a row remains past the caps */
-  char last[160];  /**< the last key visited: where the next ask resumes */
-};
-
-static int mdsync_resume_cb(const char *key, const struct md_version *v,
-                            void *arg)
-{
-  struct mdsync_resume_walk *w = (struct mdsync_resume_walk *)arg;
-
-  if (w->sent >= MDSYNC_MAX_ROWS || w->visited >= MDSYNC_MAX_VISIT) {
-    w->cut = 1;
-    return 1;
-  }
-  w->visited++;
-  ircd_strncpy(w->last, key, sizeof(w->last));
-  if (!md_key_replicable(key))
-    return 0;
-  metadata_emit_versioned(&me, w->link, NULL, w->account, key, v);
-  w->sent++;
-  return 0;
-}
-
-/** Answer a resumed ask (M1); see mdsync_answer_pull(). */
-static void mdsync_answer_resume(struct Client *link, unsigned long seq,
-                                 const char *account, const char *resume)
-{
-  struct mdsync_resume_walk w;
-
-  memset(&w, 0, sizeof(w));
-  w.link = link;
-  w.account = account;
-  metadata_account_foreach_version_after(account, resume, mdsync_resume_cb,
-                                         &w);
-  if (w.cut)
-    sendcmdto_one(&me, CMD_METADATA, link, ". %lu %s +%s", seq, account,
-                  w.last);
-  else
-    sendcmdto_one(&me, CMD_METADATA, link, ". %lu", seq);
-}
-
 void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
-                        char *accounts[], int n, const char *resume)
+                        char *accounts[], int n)
 {
-  /* The accounts whose rows were cut (M1): 16 names of up to
-   * ACCOUNTLEN, comma-separated. */
-  char cut[16 * (ACCOUNTLEN + 1) + 1];
   int i;
 
   if (!link || !accounts || n <= 0)
@@ -838,13 +790,6 @@ void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
   if (!IsIRCv3Aware(link))
     return;
 
-  if (resume) {
-    if (n == 1)
-      mdsync_answer_resume(link, seq, accounts[0], resume);
-    return;
-  }
-
-  cut[0] = '\0';
   for (i = 0; i < n; i++) {
     /* Heap-allocated: ~153KB (MDSYNC_MAX_ROWS * sizeof(struct
      * mdsync_row_candidate), plus the parallel stamps[] array) is
@@ -880,12 +825,6 @@ void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
         ev.vlen = rc->vlen;
         metadata_emit_versioned(&me, link, NULL, accounts[i], rc->key, &ev);
       }
-      if ((rows->capped || rows->visit_capped)
-          && strlen(cut) + strlen(accounts[i]) + 2 <= sizeof(cut)) {
-        if (cut[0])
-          strcat(cut, ",");
-        strcat(cut, accounts[i]);
-      }
       MyFree(rows);
     }
 
@@ -917,10 +856,7 @@ void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
     }
   }
 
-  if (cut[0])
-    sendcmdto_one(&me, CMD_METADATA, link, ". %lu %s", seq, cut);
-  else
-    sendcmdto_one(&me, CMD_METADATA, link, ". %lu", seq);
+  sendcmdto_one(&me, CMD_METADATA, link, ". %lu", seq);
 
   /* Review b4: the CLEAR floor converts only stale rows that reach this
    * server, and pulls flow one way -- a peer pulling an account we
@@ -1434,43 +1370,51 @@ void mdsync_on_pull_end(struct Client *link, unsigned long seq)
 }
 
 /* ------------------------------------------------------------------ */
-/* M1: a cut answer is resumed                                         */
+/* M4: a CLEAR's floor travels                                         */
 /* ------------------------------------------------------------------ */
 
-void mdsync_on_pull_cut(struct Client *link, char *accounts,
-                        const char *resume)
+/** The floor row: a tombstone of MD_KEY_CLEAR_FLOOR at @a st. */
+static struct md_version mdsync_floor_row(const struct md_stamp *st)
 {
-  char *names[16];
-  char *p, *start;
-  int n = 0, i;
+  struct md_version t;
 
-  if (!link || !accounts || !accounts[0] || !IsIRCv3Aware(link))
+  memset(&t, 0, sizeof(t));
+  t.st = *st;
+  t.tombstone = 1;
+  return t;
+}
+
+void mdsync_floor_send(struct Client *one, char sigil, const char *target,
+                       const struct md_stamp *st)
+{
+  struct md_version t;
+
+  if (!target || !st || !feature_bool(FEAT_METADATA_SEND_CLEAR_FLOOR))
     return;
-  if (resume) {
-    size_t len = strlen(resume);
+  t = mdsync_floor_row(st);
+  md_emit_versioned(&me, one, NULL, sigil, target, MD_KEY_CLEAR_FLOOR, &t);
+}
 
-    if (len >= 160)
-      return;
-    for (i = 0; i < (int)len; i++)
-      if ((unsigned char)resume[i] < 0x21 || (unsigned char)resume[i] > 0x7e)
-        return;
-  }
-  for (p = start = accounts;; p++) {
-    if (*p == ',' || *p == '\0') {
-      int end = (*p == '\0');
+int mdsync_floor_receive(struct Client *cptr, struct Client *sptr,
+                         char sigil, const char *target,
+                         const struct md_stamp *st)
+{
+  struct md_version t;
+  int raised;
 
-      if (p == start || p - start > ACCOUNTLEN || n >= 16)
-        return;
-      *p = '\0';
-      names[n++] = start;
-      if (end)
-        break;
-      start = p + 1;
-    }
+  if (!cptr || !sptr || !target || !st)
+    return 0;
+  if (sigil == '=') {
+    raised = metadata_lmdb_is_available()
+             ? metadata_account_floor_raise(target, st) : 1;
+  } else {
+    struct Channel *chptr = FindChannel(target);
+
+    raised = chptr ? metadata_channel_floor_raise(chptr, st) : 1;
   }
-  if (resume && n != 1)
-    return;
-  for (i = 0; i < n; i++)
-    sendcmdto_one(&me, CMD_METADATA, link, "? 0 R %s +%s", names[i],
-                  resume ? resume : "");
+  if (!raised)
+    return 0;   /* already here, so already relayed */
+  t = mdsync_floor_row(st);
+  md_emit_versioned(sptr, NULL, cptr, sigil, target, MD_KEY_CLEAR_FLOOR, &t);
+  return 1;
 }

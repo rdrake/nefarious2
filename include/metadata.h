@@ -392,10 +392,16 @@ extern int metadata_key_clearable(const char *key);
  * @return 1 and @a out set when there is one. */
 extern int metadata_account_floor_get(const char *account, struct md_stamp *out);
 
+/** The CLEAR floor's key: an internal tombstone row, on the wire only as
+ * "=<acct> <stamp> $cleared D" / "%<#chan> <stamp> $cleared D" (M4). */
+#define MD_KEY_CLEAR_FLOOR "$cleared"
+
 /** Record a CLEAR of @a account at @a tc: the floor goes up to @a tc, never
- * down (md_floor_raises()). */
-extern void metadata_account_floor_raise(const char *account,
-                                         const struct md_stamp *tc);
+ * down (md_floor_raises()).
+ * @return 1 raised, 0 already there or higher (or no store), -1 when the
+ * store refused it. */
+extern int metadata_account_floor_raise(const char *account,
+                                        const struct md_stamp *tc);
 
 /** Whether @a account has a CLEAR floor in force (md_floor_in_force()). */
 extern int metadata_account_floor_in_force(const char *account);
@@ -583,9 +589,15 @@ extern struct MetadataEntry *metadata_channel_memory_drop(struct Channel *chptr)
 /** Free a list of metadata entries (NULL-safe). */
 extern void metadata_free_entry_list(struct MetadataEntry *head);
 
-/** Raise @a chptr's CLEAR floor to @a st (memory; +R: the store too). */
-extern void metadata_channel_floor_raise(struct Channel *chptr,
-                                         const struct md_stamp *st);
+/** Raise @a chptr's CLEAR floor to @a st (memory; +R: the store too).
+ * @return 1 raised, 0 already there or higher. */
+extern int metadata_channel_floor_raise(struct Channel *chptr,
+                                        const struct md_stamp *st);
+
+/** @a chptr's CLEAR floor, when it has one in memory.
+ * @return 1 and @a out set when there is one. */
+extern int metadata_channel_floor_get(struct Channel *chptr,
+                                      struct md_stamp *out);
 
 /** Whether the live row @a in of @a key, written before @a chptr's CLEAR
  * floor (md_floor_converts()), becomes a tombstone at the floor's stamp
@@ -1004,21 +1016,6 @@ extern int metadata_account_merge(const char *account, const char *key,
  * @return the number of rows visited, or -1 on error.
  */
 extern int metadata_account_foreach_version(const char *account,
-                       int (*cb)(const char *key, const struct md_version *v, void *arg),
-                       void *arg);
-
-/** Visit @a account's stamped rows, live and tombstone, in store-key
- * order, starting after the (folded) key @a after ("" starts at the
- * first).  A pull answer resumed where an earlier one was cut (M1):
- * the walk seeks, so a resumed answer costs the rows it sends, not the
- * account's whole store.  Every stamped row has a clock row, which is
- * what is walked; a row stored before stamps existed (none) is not
- * visited.  The key handed to @a cb is the stored, folded one.
- * @param[in] cb Called once per row; a nonzero return stops the walk.
- * @return the number of rows visited, or -1 on error.
- */
-extern int metadata_account_foreach_version_after(const char *account,
-                       const char *after,
                        int (*cb)(const char *key, const struct md_version *v, void *arg),
                        void *arg);
 
