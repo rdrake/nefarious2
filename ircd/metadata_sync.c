@@ -16,7 +16,6 @@
 #include "hash.h"
 #include "ircd.h"
 #include "ircd_alloc.h"
-#include "ircd_events.h"
 #include "ircd_features.h"
 #include "ircd_log.h"
 #include "ircd_string.h"
@@ -1160,19 +1159,6 @@ static struct mdsync_eob_dedup *mdsync_eob_dedup_slot(
  * @param[in] st @a link's per-link state, already allocated by the
  *            caller (mdsync_link_state(link)).
  */
-/** End @a st's sweep: drained, or given up on (mdsync_sweep_check). */
-static void mdsync_eob_end(struct MdSyncLink *st)
-{
-  MyFree(st->eob_queue);
-  st->eob_queue = NULL;
-  st->eob_queue_count = 0;
-  st->eob_queue_next = 0;
-  st->eob_outstanding_seq = 0;
-  st->eob_deadline = 0;
-}
-
-static void mdsync_sweep_timer_arm(void);
-
 static void mdsync_eob_send_next(struct Client *link, struct MdSyncLink *st)
 {
   const char *batch[16];
@@ -1187,7 +1173,11 @@ static void mdsync_eob_send_next(struct Client *link, struct MdSyncLink *st)
     log_write(LS_SYSTEM, L_INFO, 0,
               "metadata sync with %C: %u accounts in %u requests",
               link, st->eob_queue_count, st->eob_requests_sent);
-    mdsync_eob_end(st);
+    MyFree(st->eob_queue);
+    st->eob_queue = NULL;
+    st->eob_queue_count = 0;
+    st->eob_queue_next = 0;
+    st->eob_outstanding_seq = 0;
     return;
   }
 
@@ -1205,8 +1195,6 @@ static void mdsync_eob_send_next(struct Client *link, struct MdSyncLink *st)
   mdsync_send_pull(link, st->eob_outstanding_seq, scope, batch, n);
   st->eob_requests_sent++;
   st->eob_queue_next += (unsigned int)n;
-  st->eob_deadline = CurrentTime + MDSYNC_PULL_DEADLINE;
-  mdsync_sweep_timer_arm();
 }
 
 void mdsync_link_eob(struct Client *link)
@@ -1339,7 +1327,6 @@ void mdsync_link_eob(struct Client *link)
   st->eob_queue_count = total;
   st->eob_queue_next = 0;
   st->eob_requests_sent = 0;
-  st->eob_answers = 0;
   st->eob_outstanding_seq = 0;
 
   /* Each queued account is noted pulled right away -- not only once
@@ -1377,56 +1364,5 @@ void mdsync_on_pull_end(struct Client *link, unsigned long seq)
   }
 
   st->eob_outstanding_seq = 0;
-  st->eob_answers++;
   mdsync_eob_send_next(link, st);
-}
-
-void mdsync_sweep_check(void)
-{
-  struct DLink *lp, *next;
-
-  for (lp = cli_serv(&me)->down; lp; lp = next) {
-    struct Client *link = lp->value.cptr;
-    struct MdSyncLink *st = cli_serv(link) ? cli_serv(link)->mdsync : NULL;
-
-    next = lp->next;
-    if (!st || !st->eob_outstanding_seq || !st->eob_deadline
-        || CurrentTime < st->eob_deadline)
-      continue;
-    st->eob_outstanding_seq = 0;
-    if (!st->eob_answers) {
-      log_write(LS_SYSTEM, L_WARNING, 0,
-                "metadata sync with %C: no answer to its first request in "
-                "%d s - sweep of %u accounts given up",
-                link, MDSYNC_PULL_DEADLINE, st->eob_queue_count);
-      mdsync_eob_end(st);
-      continue;
-    }
-    log_write(LS_SYSTEM, L_WARNING, 0,
-              "metadata sync with %C: request %u unanswered in %d s - "
-              "going on to the next", link, st->eob_requests_sent,
-              MDSYNC_PULL_DEADLINE);
-    mdsync_eob_send_next(link, st);
-  }
-}
-
-static void mdsync_sweep_timer_cb(struct Event *ev)
-{
-  if (ev_type(ev) == ET_EXPIRE)
-    mdsync_sweep_check();
-}
-
-/** Start the deadline check's periodic timer, once: it runs for the life
- * of the process, every MDSYNC_PULL_DEADLINE / 4 seconds, and finds
- * nothing to do while no sweep is out. */
-static void mdsync_sweep_timer_arm(void)
-{
-  static struct Timer timer;
-  static int armed;
-
-  if (armed)
-    return;
-  armed = 1;
-  timer_add(timer_init(&timer), mdsync_sweep_timer_cb, NULL, TT_PERIODIC,
-            MDSYNC_PULL_DEADLINE / 4);
 }
