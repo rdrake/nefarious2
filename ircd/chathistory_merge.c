@@ -487,12 +487,42 @@ void hm_splice_context(struct HistoryMessage *merged,
   }
 }
 
+/** The cut shared by both children asks: @a v holds @a n rows oldest
+ * first; returns the index of the newest row whose context range was not
+ * received (-1 when every row's was).
+ *
+ * received() is monotone in the row's time (a later start is a sub-range
+ * of an earlier one): every row up to the newest rejected one is
+ * rejected, every row after it passes.  So the oldest row decides whether
+ * anything is wanted, the newest whether everything is, and between them
+ * a bisection finds the cut: at most ceil(log2 n) + 2 calls (each reads
+ * the window record and scans every storage peer's absences; fix round
+ * 1). */
+static int wanted_cut(const struct HistoryMessage **v, int n,
+                      int (*received)(uint64_t ms, void *ctx), void *ctx)
+{
+  int lo = 0, hi = n - 1;   /* v[lo] rejected, v[hi] passes */
+
+  if (received(hm_ts_ms(v[0]->timestamp), ctx))
+    return -1;
+  if (n == 1 || !received(hm_ts_ms(v[n - 1]->timestamp), ctx))
+    return n - 1;
+  while (hi - lo > 1) {
+    int mid = lo + (hi - lo) / 2;
+    if (received(hm_ts_ms(v[mid]->timestamp), ctx))
+      hi = mid;
+    else
+      lo = mid;
+  }
+  return lo;
+}
+
 int hm_children_wanted(const struct HistoryMessage *rows,
                        int (*received)(uint64_t ms, void *ctx), void *ctx,
                        const char **ids, int max)
 {
   const struct HistoryMessage *m, **v;
-  int n = 0, i, cut = -1, out = 0;
+  int n = 0, i, cut, out = 0;
 
   if (!rows || !received || !ids || max <= 0)
     return 0;
@@ -505,30 +535,59 @@ int hm_children_wanted(const struct HistoryMessage *rows,
   for (i = 0, m = rows; m; m = m->next)
     if (!m->is_context)
       v[i++] = m;
-  /* received() is monotone in the row's time (a later start is a
-   * sub-range of an earlier one): every row up to the newest rejected one
-   * is rejected, every row after it passes.  So the oldest row decides
-   * whether anything is wanted, the newest whether everything is, and
-   * between them a bisection finds the cut: at most ceil(log2 n) + 2
-   * calls (each reads the window record and scans every storage peer's
-   * absences; fix round 1). */
-  if (!received(hm_ts_ms(v[0]->timestamp), ctx)) {
-    if (n == 1 || !received(hm_ts_ms(v[n - 1]->timestamp), ctx))
-      cut = n - 1;
-    else {
-      int lo = 0, hi = n - 1;   /* v[lo] rejected, v[hi] passes */
-      while (hi - lo > 1) {
-        int mid = lo + (hi - lo) / 2;
-        if (received(hm_ts_ms(v[mid]->timestamp), ctx))
-          hi = mid;
-        else
-          lo = mid;
-      }
-      cut = lo;
-    }
-  }
+  cut = wanted_cut(v, n, received, ctx);
   for (i = 0; i <= cut && out < max; i++)
     ids[out++] = v[i]->msgid;
+  MyFree(v);
+  return out;
+}
+
+static int by_row_time(const void *a, const void *b)
+{
+  uint64_t x = hm_ts_ms((*(const struct HistoryMessage *const *)a)->timestamp);
+  uint64_t y = hm_ts_ms((*(const struct HistoryMessage *const *)b)->timestamp);
+
+  return x < y ? -1 : x > y;
+}
+
+static int has_msgid(const struct HistoryMessage *rows, const char *msgid)
+{
+  for (; rows; rows = rows->next)
+    if (!rows->is_context && strcmp(rows->msgid, msgid) == 0)
+      return 1;
+  return 0;
+}
+
+int hm_peer_children_wanted(const struct HistoryMessage *peer,
+                            const struct HistoryMessage *local,
+                            int (*listed)(const char *msgid, void *ctx),
+                            void *lctx,
+                            int (*received)(uint64_t ms, void *ctx), void *rctx,
+                            const char **ids, int max)
+{
+  const struct HistoryMessage *m, **v;
+  int n = 0, i, cut, out = 0;
+
+  if (!peer || !received || !ids || max <= 0)
+    return 0;
+  for (m = peer; m; m = m->next)
+    n++;
+  v = (const struct HistoryMessage **)MyMalloc((size_t)n * sizeof(*v));
+  for (n = 0, m = peer; m; m = m->next) {
+    if (m->is_context || has_msgid(local, m->msgid)
+        || (listed && listed(m->msgid, lctx)))
+      continue;
+    for (i = 0; i < n && strcmp(v[i]->msgid, m->msgid); i++)
+      ;
+    if (i == n)
+      v[n++] = m;
+  }
+  if (n > 0) {
+    qsort(v, (size_t)n, sizeof(*v), by_row_time);
+    cut = wanted_cut(v, n, received, rctx);
+    for (i = 0; i <= cut && out < max; i++)
+      ids[out++] = v[i]->msgid;
+  }
   MyFree(v);
   return out;
 }

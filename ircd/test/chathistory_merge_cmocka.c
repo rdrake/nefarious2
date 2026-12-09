@@ -572,6 +572,45 @@ static void test_children_wanted_cuts_at_newest_unreceived(void **s)
   history_free_messages(m);
 }
 
+/* H2: the second children request.  The page's peer-only rows -- not
+ * context, not a local row, not asked about already, each msgid once --
+ * in time order whatever order they came in, cut by the same rule. */
+static int listed_x(const char *msgid, void *ctx)
+{
+  (void)ctx;
+  return strcmp(msgid, "x") == 0;
+}
+
+static void test_peer_children_wanted(void **s)
+{
+  /* peers' rows as they came: q(3.0) p(1.0) [ctx k] x(0.5, asked) l(2.0,
+   * local) p again (another store's copy) r(5.0) */
+  struct HistoryMessage *peer = chain(7, row("q", "3.000", ""), row("p", "1.000", ""),
+                                      row("k", "1.500", ""), row("x", "0.500", ""),
+                                      row("l", "2.000", ""), row("p", "1.000", ""),
+                                      row("r", "5.000", ""));
+  struct HistoryMessage *local = row("l", "2.000", "");
+  const char *out[8] = { NULL };
+
+  (void)s;
+  peer->next->next->is_context = 1;
+  received_calls = 0;
+  received_always = -1;
+  received_from = 4000;                 /* rejects [p..q], passes [r, now] */
+  assert_int_equal(hm_peer_children_wanted(peer, local, listed_x, NULL,
+                                           fake_received, NULL, out, 8), 2);
+  assert_string_equal(out[0], "p");
+  assert_string_equal(out[1], "q");
+  assert_null(out[2]);
+  received_always = 1;
+  assert_int_equal(hm_peer_children_wanted(peer, local, listed_x, NULL,
+                                           fake_received, NULL, out, 8), 0);
+  assert_int_equal(hm_peer_children_wanted(NULL, local, listed_x, NULL,
+                                           fake_received, NULL, out, 8), 0);
+  history_free_messages(peer);
+  history_free_messages(local);
+}
+
 /* Every row's context range was received: nothing to ask.  The oldest
  * row passing settles it: one call. */
 static void test_children_wanted_all_received(void **s)
@@ -2286,6 +2325,7 @@ int main(void)
     cmocka_unit_test(test_responder_skip_keeps_redacts),
     cmocka_unit_test(test_idset_duplicates_do_not_overflow),
     cmocka_unit_test(test_children_wanted_cuts_at_newest_unreceived),
+    cmocka_unit_test(test_peer_children_wanted),
     cmocka_unit_test(test_children_wanted_all_received),
     cmocka_unit_test(test_children_wanted_none_received_skips_context),
     cmocka_unit_test(test_children_wanted_max),
