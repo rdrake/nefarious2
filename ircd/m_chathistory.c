@@ -8412,8 +8412,11 @@ static void skip_redacted_context(const char *target, struct HistoryMessage **he
  * every row it is sent, as for page context (a responder's replicated
  * presence records can differ from the origin's, and only the origin holds
  * a session anchor).  At most min(@a cap, FED_CHILDREN_MAX) children other
- * than REDACTs, every REDACT besides.  Each child goes after a CH C naming
- * its parent (send_ch_rows, parents 0: the stubs are not sent).  @a list
+ * than REDACTs are read, HISTORY_CTX_PER_PARENT of them per msgid, and
+ * every REDACT besides, and a legacy link past either bound only if it is
+ * a REDACT (history_attach_context_max).  Each child goes after a CH C
+ * naming its parent (send_ch_rows, parents 0: the stubs are not sent).
+ * @a list
  * is split in place.
  * @return The children sent, REDACTs included. */
 static int fed_children_answer(struct Client *to, const char *target, const char *reqid,
@@ -8438,7 +8441,10 @@ static int fed_children_answer(struct Client *to, const char *target, const char
   }
   if (!stubs)
     return 0;
-  history_attach_context(target, stubs);
+  /* Bounded as a page's context is (H10); @a cap applies below, to what is
+   * sent: the fetches include replies, which are never sent, so a budget
+   * of @a cap would answer short while more children exist. */
+  history_attach_context_max(target, stubs, HISTORY_CTX_PER_PARENT, HISTORY_CTX_BUDGET);
   skip_redacted_context(target, &stubs, 0);
   /* A REDACT child is never dropped -- not for the requester's type mask
    * (a client without draft/message-redaction: the requester's own replay
