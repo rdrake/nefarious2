@@ -2804,6 +2804,7 @@ struct FedCtxPair {
   char child[HISTORY_MSGID_LEN];
   char parent[HISTORY_MSGID_LEN];
   char tags[512];   /**< Child's client-only tags (CH R never carries them) */
+  char from[4];     /**< the responder that sent it: only its own row is the child */
 };
 /** The children leg's CH C declarations in flight (W5 Task 14).  Each one
  * is removed when its row arrives (add_fed_child), and a responder sends a
@@ -5793,7 +5794,7 @@ static void free_fed_request(struct FedRequest *req)
  * without cutting the page (F-4).  A row past MAX_FED_MESSAGES is dropped
  * and cuts the page.  A REDACT dropped either way leaves its target in
  * req->leg.side, so the page still hides it. */
-static void add_fed_message(struct FedRequest *req, const char *msgid,
+static void add_fed_message(struct FedRequest *req, struct Client *from, const char *msgid,
                             const char *timestamp, int type,
                             const char *sender, const char *account,
                             const char *content, const char *client_tags)
@@ -5816,7 +5817,7 @@ static void add_fed_message(struct FedRequest *req, const char *msgid,
   if (client_tags)
     ircd_strncpy(msg->client_tags, client_tags, sizeof(msg->client_tags));
 
-  switch (hm_leg_add(&req->leg, msg, req->local_msgs,
+  switch (hm_leg_add(&req->leg, msg, cli_yxx(from), req->local_msgs,
                      MAX_FED_MESSAGES, MAX_FED_CONTEXT)) {
   case HM_DROP_ROW:
     req->fed_truncated = 1;   /* rows beyond the cap are dropped: say so */
@@ -5852,17 +5853,41 @@ static int fed_k_listed(const struct FedRequest *req, const char *msgid)
                  fed_k_id_cmp) != NULL;
 }
 
-/** Add a row of the children leg (CH Q K, W5 Task 14) to req->k_msgs as a
- * context child.  Its parent is its CH C declaration's (removed from the
- * table on match), else the row's own (hm_context_parent: a TAGMSG's
- * +reply / +draft/reply, a REDACT's first content word); the
- * declaration's tags fill in when the row brought none.  Dropped (and
- * counted) past FED_CHILDREN_MAX children (a REDACT's target is kept in
- * req->leg.side all the same), with no parent, with a parent the request
- * did not ask about (fed_k_listed), after the answer went out, or unless
- * it is a TAGMSG or a REDACT.  Never touches the page leg's rows,
- * fed_truncated or cut: a child lost costs a page context, never a row. */
-static void add_fed_child(struct FedRequest *req, const char *msgid,
+/** Take responder @a from's declaration of @a msgid out of the children
+ * leg's table (W5 Task 15 fix round 2), its parent copied to @a parent and
+ * its tags to @a tags (when not NULL).
+ * @return 1 when it was declared, else 0. */
+static int fed_k_take_decl(struct FedRequest *req, const char *msgid, const char *from,
+                           char *parent, size_t plen, char *tags, size_t tlen)
+{
+  int i;
+
+  for (i = 0; i < req->k_decl_count; i++) {
+    if (strcmp(req->k_decl[i].child, msgid) == 0 && strcmp(req->k_decl[i].from, from) == 0) {
+      ircd_strncpy(parent, req->k_decl[i].parent, plen);
+      if (tags)
+        ircd_strncpy(tags, req->k_decl[i].tags, tlen);
+      req->k_decl[i] = req->k_decl[--req->k_decl_count];
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/** Add a row of the children leg (CH Q K, W5 Task 14), sent by responder
+ * @a from, to req->k_msgs as a context child.  Its parent is its CH C
+ * declaration's (that responder's, removed from the table on match), else
+ * the row's own (hm_context_parent: a TAGMSG's +reply / +draft/reply, a
+ * REDACT's first content word); the declaration's tags fill in when the
+ * row brought none.  Dropped (and counted) unless it is a TAGMSG or a
+ * REDACT, with no parent, with a parent the request did not ask about
+ * (fed_k_listed), or after the answer went out.  Another store's copy of
+ * a child held (hm_same_copy) is dropped uncounted, the held one taking
+ * its tags.  Past FED_CHILDREN_MAX children it is dropped and counted, a
+ * REDACT's target kept in req->leg.side all the same.  Never touches the
+ * page leg's rows, fed_truncated or cut: a child lost costs a page
+ * context, never a row. */
+static void add_fed_child(struct FedRequest *req, struct Client *from, const char *msgid,
                           const char *timestamp, int type,
                           const char *sender, const char *account,
                           const char *content, const char *client_tags)
@@ -5870,28 +5895,10 @@ static void add_fed_child(struct FedRequest *req, const char *msgid,
   struct HistoryMessage *msg, **tp;
   char parent[HISTORY_MSGID_LEN] = "";
   char dtags[sizeof(req->k_decl[0].tags)] = "";
-  int i;
 
+  fed_k_take_decl(req, msgid, cli_yxx(from), parent, sizeof(parent), dtags, sizeof(dtags));
   /* A type out of range (CH R / B carry it as a number) is never taken. */
-  if (!history_type_valid(type)) {
-    fed_children_dropped++;
-    return;
-  }
-
-  for (i = 0; i < req->k_decl_count; i++) {
-    if (strcmp(req->k_decl[i].child, msgid) == 0) {
-      ircd_strncpy(parent, req->k_decl[i].parent, sizeof(parent));
-      ircd_strncpy(dtags, req->k_decl[i].tags, sizeof(dtags));
-      req->k_decl[i] = req->k_decl[--req->k_decl_count];
-      break;
-    }
-  }
-  if (req->response_sent || req->k_count >= FED_CHILDREN_MAX
-      || (type != HISTORY_TAGMSG && type != HISTORY_REDACT)) {
-    /* A REDACT past the cap still hides its target (W5 Task 15 fix round
-     * 1): it is kept in the request's side set. */
-    if (!req->response_sent && req->k_count >= FED_CHILDREN_MAX)
-      hm_idset_note_redact(&req->leg.side, type, content);
+  if (req->response_sent || (type != HISTORY_TAGMSG && type != HISTORY_REDACT)) {
     fed_children_dropped++;
     return;
   }
@@ -5905,10 +5912,9 @@ static void add_fed_child(struct FedRequest *req, const char *msgid,
   msg->type = type;
   if (content)
     ircd_strncpy(msg->content, content, sizeof(msg->content));
-  if (client_tags && client_tags[0])
+  if (client_tags)
     ircd_strncpy(msg->client_tags, client_tags, sizeof(msg->client_tags));
-  else if (dtags[0])
-    ircd_strncpy(msg->client_tags, dtags, sizeof(msg->client_tags));
+  hm_lend_tags(msg, dtags);
   if ((!parent[0] && !hm_context_parent(msg, parent, sizeof(parent)))
       || !fed_k_listed(req, parent)) {
     history_free_messages(msg);
@@ -5918,14 +5924,20 @@ static void add_fed_child(struct FedRequest *req, const char *msgid,
   msg->is_context = 1;
   ircd_strncpy(msg->ctx_parent, parent, sizeof(msg->ctx_parent));
   for (tp = &req->k_msgs; *tp; tp = &(*tp)->next)
-    if (strcmp((*tp)->msgid, msgid) == 0 && strcmp((*tp)->ctx_parent, parent) == 0
-        && strcmp((*tp)->timestamp, msg->timestamp) == 0) {
-      /* Another store's copy of a child held (H5): not counted, so copies
-       * never fill FED_CHILDREN_MAX; the held one takes its tags. */
+    if (hm_same_copy(*tp, msg)) {
+      /* Another store's copy (H5): not counted, so copies never fill
+       * FED_CHILDREN_MAX; the held one takes its tags. */
       hm_lend_tags(*tp, msg->client_tags);
       history_free_messages(msg);
       return;
     }
+  if (req->k_count >= FED_CHILDREN_MAX) {
+    /* A REDACT past the cap still hides its target (W5 Task 15 fix round 1). */
+    hm_idset_note_redact(&req->leg.side, type, msg->content);
+    history_free_messages(msg);
+    fed_children_dropped++;
+    return;
+  }
   *tp = msg;
   req->k_count++;
   fed_children_rows++;
@@ -5972,24 +5984,6 @@ static void fed_close_page(struct FedRequest *req, struct HistoryMessage **page)
               req->target, req->reqid, n);
 }
 
-/** Take a declaration out of the children leg's table (W5 Task 15 fix
- * round 2): @a msgid's, its parent copied to @a parent.
- * @return 1 when it was declared, else 0. */
-static int fed_k_forget_decl(struct FedRequest *req, const char *msgid,
-                             char *parent, size_t plen)
-{
-  int i;
-
-  for (i = 0; i < req->k_decl_count; i++) {
-    if (strcmp(req->k_decl[i].child, msgid) == 0) {
-      ircd_strncpy(parent, req->k_decl[i].parent, plen);
-      req->k_decl[i] = req->k_decl[--req->k_decl_count];
-      return 1;
-    }
-  }
-  return 0;
-}
-
 /** A peer's row this request could not take before reading its content
  * (W5 Task 15 fix rounds 1 and 2): a CH B whose first line found no
  * reassembly slot (MAX_PENDING_CHUNKS), a CH B or CH Z that would not
@@ -6004,16 +5998,16 @@ static int fed_k_forget_decl(struct FedRequest *req, const char *msgid,
  *   - A row lost from the page leg that its CH C did not declare context
  *     is a row lost: the page is cut (partial).  Lost context -- declared,
  *     or on the children leg -- is never partial. */
-static void fed_row_lost(struct FedRequest *req, int k_leg, const char *msgid,
-                         int type)
+static void fed_row_lost(struct FedRequest *req, struct Client *from, int k_leg,
+                         const char *msgid, int type)
 {
   char parent[HISTORY_MSGID_LEN] = "";
   int declared;
 
   if (k_leg)
-    declared = fed_k_forget_decl(req, msgid, parent, sizeof(parent));
+    declared = fed_k_take_decl(req, msgid, cli_yxx(from), parent, sizeof(parent), NULL, 0);
   else
-    declared = hm_leg_forget_decl(&req->leg, msgid, parent, sizeof(parent));
+    declared = hm_leg_forget_decl(&req->leg, msgid, cli_yxx(from), parent, sizeof(parent));
   if (type == HISTORY_REDACT) {
     if (declared && parent[0])
       hm_idset_add(&req->leg.side, parent);
@@ -9242,17 +9236,18 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
         pair->tags[0] = '\0';
         if (parc > 5 && parv[5])
           ircd_strncpy(pair->tags, parv[5], sizeof(pair->tags));
+        ircd_strncpy(pair->from, cli_yxx(sptr), sizeof(pair->from));
       }
       return 0;
     }
 
-    /* The page leg (W5 Task 15 fix round 1): kept until its row comes,
-     * which takes it out (remove-on-match), so the 65th and later
-     * declarations of a page are honoured; a row that came first becomes
-     * the child now (hm_leg_declare).  A full table is recorded: only then
-     * may an undeclared row be derived as context (F-3's fallback). */
+    /* The page leg (W5 Task 15 fix round 1): kept until this responder's
+     * row comes, which takes it out (remove-on-match), so the 65th and
+     * later declarations of a page are honoured.  A full table is
+     * recorded: only then may an undeclared row be derived as context
+     * (F-3's fallback). */
     hm_leg_declare(&req->leg, parv[3], parv[4], (parc > 5 && parv[5]) ? parv[5] : "",
-                   MAX_FED_CONTEXT);
+                   cli_yxx(sptr));
   }
   else if (strcmp(subcmd, "R") == 0) {
     /* Response: R <reqid> <msgid> <ts> <type> <sender> <account> :<content> */
@@ -9282,10 +9277,10 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
      * line's ,C segment brought (parse_server's per-line stash of this
      * link; empty from a responder that sends none). */
     if (k_leg)
-      add_fed_child(req, msgid, timestamp, type, sender, account, content,
+      add_fed_child(req, sptr, msgid, timestamp, type, sender, account, content,
                     cli_s2s_client_tags(cptr));
     else
-      add_fed_message(req, msgid, timestamp, type, sender, account, content,
+      add_fed_message(req, sptr, msgid, timestamp, type, sender, account, content,
                       cli_s2s_client_tags(cptr));
   }
   else if (strcmp(subcmd, "D") == 0) {   /* a redaction from the catch-up scan */
@@ -9350,23 +9345,23 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
         memset(&rec, 0, sizeof(rec));
         if (history_deserialize_record(decoded, decoded_len, &rec) == 0) {
           if (k_leg)
-            add_fed_child(req, msgid, timestamp, rec.type, sender, account,
+            add_fed_child(req, sptr, msgid, timestamp, rec.type, sender, account,
                           rec.content, rec.client_tags);
           else
-            add_fed_message(req, msgid, timestamp, rec.type, sender, account,
+            add_fed_message(req, sptr, msgid, timestamp, rec.type, sender, account,
                             rec.content, rec.client_tags);
         } else {
           Debug((DEBUG_DEBUG, "CH Z: undecodable record for %s, dropping", msgid));
-          fed_row_lost(req, k_leg, msgid, type);
+          fed_row_lost(req, sptr, k_leg, msgid, type);
         }
         MyFree(decoded);
       } else
-        fed_row_lost(req, k_leg, msgid, type);
+        fed_row_lost(req, sptr, k_leg, msgid, type);
     }
 #else
     /* No zstd support - can't decompress, skip this message */
     Debug((DEBUG_DEBUG, "CH Z: Received compressed response but USE_ZSTD not enabled"));
-    fed_row_lost(req, k_leg, msgid, type);
+    fed_row_lost(req, sptr, k_leg, msgid, type);
 #endif
   }
   else if (strcmp(subcmd, "B") == 0) {
@@ -9450,7 +9445,7 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
       if (!chunk) {
         /* No slot: the row is lost before it is read.  Its continuations
          * find no chunk and are ignored. */
-        fed_row_lost(req, k_leg, msgid, atoi(parv[5]));
+        fed_row_lost(req, sptr, k_leg, msgid, atoi(parv[5]));
         return 0;
       }
     }
@@ -9466,14 +9461,14 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
 
       if (ch_base64_decode(chunk->b64_data, chunk->b64_len, &decoded, &decoded_len)) {
         if (k_leg)
-          add_fed_child(req, chunk->msgid, chunk->timestamp, chunk->type,
+          add_fed_child(req, sptr, chunk->msgid, chunk->timestamp, chunk->type,
                         chunk->sender, chunk->account, decoded, chunk->client_tags);
         else
-          add_fed_message(req, chunk->msgid, chunk->timestamp, chunk->type,
+          add_fed_message(req, sptr, chunk->msgid, chunk->timestamp, chunk->type,
                           chunk->sender, chunk->account, decoded, chunk->client_tags);
         MyFree(decoded);
       } else
-        fed_row_lost(req, k_leg, chunk->msgid, chunk->type);
+        fed_row_lost(req, sptr, k_leg, chunk->msgid, chunk->type);
       free_chunk(chunk);
     }
   }

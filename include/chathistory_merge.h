@@ -266,8 +266,8 @@ enum hm_admit {
   HM_DROP_INVALID,   /**< a row whose type this server does not know (a
                       *   peer's): dropped, counted nowhere */
   HM_DROP_COPY       /**< another responder's copy of a row or child the
-                      *   leg holds (H5): dropped, counted nowhere, its
-                      *   tags lent to the held one */
+                      *   leg holds (hm_same_copy): dropped, counted
+                      *   nowhere, its tags lent to the held one */
 };
 
 /** Take one row (@a is_context: a declared or derived context child) against
@@ -278,8 +278,8 @@ extern enum hm_admit hm_fed_admit(int is_context, int *rows, int *ctx,
 
 /** The page leg's CH C declarations in flight (W5 Task 15 fix round 1).
  * A responder sends each declaration right before its row (send_ch_rows),
- * and the row takes it out (remove-on-match), so a table this size fills
- * only if 64 rows never come. */
+ * and that responder's row takes it out (remove-on-match), so a table this
+ * size fills only if 64 rows never come. */
 #define HM_DECL_MAX 64
 
 /** A CH C declaration: @a child is a context child of @a parent. */
@@ -287,6 +287,8 @@ struct hm_decl {
   char child[HISTORY_MSGID_LEN];
   char parent[HISTORY_MSGID_LEN];
   char tags[512];   /**< the child's client-only tags (CH R never carried them) */
+  char from[4];     /**< the responder that sent it (its numeric): only its
+                     *   own row is the child it names */
 };
 
 /** A federated request's page leg (W5 Task 15): what the peers sent as rows
@@ -312,37 +314,47 @@ struct hm_page_leg {
  * one came from an older peer).  NULL or empty @a tags lend nothing. */
 extern void hm_lend_tags(struct HistoryMessage *kept, const char *tags);
 
-/** Take a peer's row into @a leg.  It is a context child when a declaration
- * names it (taken out of the table), else -- only when @a leg->derive and a
- * declaration was lost -- when hm_page_parent places it on the page (parents
- * among @a local and the leg's rows).  A peer's in-span reaction, never
- * declared, stays a row, as on a local page.  Another responder's copy
- * of a row the leg holds (same msgid and time), or of a child of the
- * same parent, is dropped uncounted (HM_DROP_COPY), the held one taking
- * its tags when it has none.  Anything else then counts against
- * @a ctx_max or @a row_max (hm_fed_admit); dropped, it is freed, and a
- * REDACT dropped leaves its target in @a leg->side.
+/** Is @a b another responder's copy of @a a, in the same place?  The same
+ * msgid, time and type, both rows or both context children of the same
+ * parent, and the same parent of their own (hm_context_parent: a TAGMSG's
+ * +reply, a REDACT's target), so dropping one loses neither a placement nor
+ * a REDACT's evidence.  Every store holds a row under the msgid it was
+ * relayed with, but a store may have re-stamped its time (a peer's
+ * out-of-range time on receipt), and the requester's presence filter
+ * judges each time by itself.  hm_find_dup's other test (same time,
+ * sender, type and content under another msgid) is left to the merge. */
+extern int hm_same_copy(const struct HistoryMessage *a, const struct HistoryMessage *b);
+
+/** Take a peer's row, sent by responder @a from, into @a leg.  It is a
+ * context child when @a from declared it (the declaration taken out of the
+ * table), else -- only when @a leg->derive and a declaration was lost --
+ * when hm_page_parent places it on the page (parents among @a local and
+ * the leg's rows).  A peer's in-span reaction, never declared, stays a
+ * row, as on a local page; another store's page row may be the same
+ * message as a child, and both are kept (the merge splices no child the
+ * page has as a row).  A copy of one the leg holds (hm_same_copy) is
+ * dropped uncounted (HM_DROP_COPY), the held one taking its tags when it
+ * has none.  Anything else then counts against @a ctx_max or @a row_max
+ * (hm_fed_admit); dropped, it is freed, and a REDACT dropped leaves its
+ * target in @a leg->side.
  * @return the admission (HM_DROP_ROW: the caller cuts the page). */
 extern enum hm_admit hm_leg_add(struct hm_page_leg *leg, struct HistoryMessage *msg,
-                                const struct HistoryMessage *local,
+                                const char *from, const struct HistoryMessage *local,
                                 int row_max, int ctx_max);
 
-/** A CH C declaration for @a leg.  A row already here under @a child, not
- * yet context (it came first; with three or more stores a second
- * responder may declare a child the first already sent), becomes the
- * context child, moving from the row budget to
- * the context budget (dropped when that is full, a REDACT's target kept);
- * else the declaration waits in the table, or, the table full, is lost
- * (@a leg->decl_lost). */
+/** A CH C declaration from responder @a from for @a leg: it waits in the
+ * table for that responder's row, which comes after it, or, the table
+ * full, is lost (@a leg->decl_lost). */
 extern void hm_leg_declare(struct hm_page_leg *leg, const char *parent,
-                           const char *child, const char *tags, int ctx_max);
+                           const char *child, const char *tags, const char *from);
 
-/** A row @a leg will never get (lost before it was read): take its
- * declaration out of the table, its parent (for a REDACT: its target)
- * copied to @a parent when @a parent is not NULL.  @return 1 when it was
- * declared (context: its loss is never partial), else 0. */
+/** A row of responder @a from that @a leg will never get (lost before it
+ * was read): take its declaration out of the table, its parent (for a
+ * REDACT: its target) copied to @a parent when @a parent is not NULL.
+ * @return 1 when it was declared (context: its loss is never partial),
+ * else 0. */
 extern int hm_leg_forget_decl(struct hm_page_leg *leg, const char *child,
-                              char *parent, size_t plen);
+                              const char *from, char *parent, size_t plen);
 
 /** When @a leg lost a REDACT whose target it cannot know (@a
  * leg->side.lost), withhold every entry of the finished @a page a REDACT

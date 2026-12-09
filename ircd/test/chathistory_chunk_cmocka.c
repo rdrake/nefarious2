@@ -350,26 +350,37 @@ static void pieces_cut_at_different_places_stay_apart(void **state)
   assert_int_equal(chunks_held(), 0);
 }
 
-/** The children leg (<reqid>K) keeps its responders apart too: two
- * stores each send their copy of a reaction (a TAGMSG) to a row the
- * request asked the children of, each declared by its CH C. */
-static void the_children_leg_keeps_responders_apart(void **state)
+/** The children leg asks the children of AB-0, and each of @a n stores
+ * declares AB-1 under it (CH C <reqid>K), a TAGMSG. */
+static void k_leg_declared(struct Client **stores, int n)
 {
-  char p[8][600], q[8][600];
-  int n = b64_pieces(long_row, 120, p, 8);
-  int m = b64_pieces(other_row, 120, q, 8);
   int i;
 
   req->k_ids = MyCalloc(1, sizeof(*req->k_ids));
   strcpy(req->k_ids[0], "AB-0");
   req->k_id_count = 1;
-  req->k_pending = 2;
-  for (i = 0; i < 2; i++) {
+  req->k_pending = n;
+  for (i = 0; i < n; i++) {
     strcpy(req->k_decl[i].child, "AB-1");
     strcpy(req->k_decl[i].parent, "AB-0");
+    strcpy(req->k_decl[i].from, cli_yxx(stores[i]));
   }
-  req->k_decl_count = 2;
+  req->k_decl_count = n;
   row_type = "8";                      /* HISTORY_TAGMSG */
+}
+
+/** The children leg (<reqid>K) keeps its responders apart too: two
+ * stores each send their copy of a reaction to a row the request asked
+ * the children of, each declared by its CH C. */
+static void the_children_leg_keeps_responders_apart(void **state)
+{
+  char p[8][600], q[8][600];
+  struct Client *stores[2] = { &store_x, &store_y };
+  int n = b64_pieces(long_row, 120, p, 8);
+  int m = b64_pieces(other_row, 120, q, 8);
+  int i;
+
+  k_leg_declared(stores, 2);
   for (i = 0; i < n || i < m; i++) {
     if (i < n)
       b_line(&hub, &store_x, REQID "K", "AB-1", i == 0, i < n - 1, p[i]);
@@ -381,33 +392,49 @@ static void the_children_leg_keeps_responders_apart(void **state)
   assert_int_equal(copies_reading(req->k_msgs, "AB-1", other_row), 1);
   assert_int_equal(chunks_held(), 0);
   assert_int_equal(rows_lost, 0);
+  assert_int_equal(req->k_decl_count, 0);
 }
 
 /** Two stores send their copy of the same child, at the same time and
  * under the same parent (H5): it is held and counted once, and each copy
- * took its own declaration. */
+ * took its own responder's declaration. */
 static void copies_of_a_child_count_once(void **state)
 {
   char p[8][600];
-  struct Client *from[2] = { &store_x, &hub };
+  struct Client *stores[2] = { &store_x, &hub };
   int i;
 
   (void)b64_pieces("short", 120, p, 8);
-  req->k_ids = MyCalloc(1, sizeof(*req->k_ids));
-  strcpy(req->k_ids[0], "AB-0");
-  req->k_id_count = 1;
-  row_type = "8";                      /* HISTORY_TAGMSG */
+  k_leg_declared(stores, 2);
   same_time = 1;
-  for (i = 0; i < 2; i++) {
-    strcpy(req->k_decl[i].child, "AB-1");
-    strcpy(req->k_decl[i].parent, "AB-0");
-  }
-  req->k_decl_count = 2;
   for (i = 0; i < 2; i++)
-    b_line(&hub, from[i], REQID "K", "AB-1", 1, 0, p[0]);
+    b_line(&hub, stores[i], REQID "K", "AB-1", 1, 0, p[0]);
   assert_int_equal(copies(req->k_msgs, "AB-1"), 1);
   assert_int_equal(req->k_count, 1);
   assert_int_equal(req->k_decl_count, 0);
+}
+
+/** With FED_CHILDREN_MAX children held, a copy of one of them is still a
+ * copy: dropped uncounted, its tags lent to the held one, not refused by
+ * the cap. */
+static void a_full_children_leg_still_takes_a_copy_s_tags(void **state)
+{
+  char p[8][600];
+  struct Client *stores[2] = { &store_x, &hub };
+  unsigned long dropped;
+
+  (void)b64_pieces("short", 120, p, 8);
+  k_leg_declared(stores, 2);
+  same_time = 1;
+  b_line(&hub, &store_x, REQID "K", "AB-1", 1, 0, p[0]);
+  req->k_count = FED_CHILDREN_MAX;
+  dropped = fed_children_dropped;
+  strcpy(cli_s2s_client_tags(&hub), "+draft/react=y");
+  b_line(&hub, &hub, REQID "K", "AB-1", 1, 0, p[0]);
+  cli_s2s_client_tags(&hub)[0] = '\0';
+  assert_int_equal(copies(req->k_msgs, "AB-1"), 1);
+  assert_string_equal(req->k_msgs->client_tags, "+draft/react=y");
+  assert_int_equal(fed_children_dropped, dropped);
 }
 
 /** A responder's continuation with no first line of its own is not put
@@ -549,6 +576,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(two_responders_over_two_links_out_of_step, setup, teardown),
     cmocka_unit_test_setup_teardown(pieces_cut_at_different_places_stay_apart, setup, teardown),
     cmocka_unit_test_setup_teardown(the_children_leg_keeps_responders_apart, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_full_children_leg_still_takes_a_copy_s_tags, setup, teardown),
     cmocka_unit_test_setup_teardown(copies_of_a_child_count_once, setup, teardown),
     cmocka_unit_test_setup_teardown(a_continuation_never_joins_another_store_s_row, setup, teardown),
     cmocka_unit_test_setup_teardown(a_direct_link_s_pieces_stay_its_own, setup, teardown),

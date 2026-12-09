@@ -234,11 +234,6 @@ struct HistoryMessage {
    * the sender was unauthenticated, so nothing may stand the sender
    * mask in for it (m_redact's mask fallback skips such rows). */
   int header_repaired;
-  /** A federated peer row only: how many other responders' copies of it,
-   * sent as rows too, were dropped uncounted (hm_leg_add; H5).  A later
-   * CH C for one of them makes a context copy of the row instead of
-   * moving the row itself (hm_leg_declare).  In memory only. */
-  int fed_copies;
 };
 
 /** Target info for CHATHISTORY TARGETS query. */
