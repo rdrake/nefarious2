@@ -1660,14 +1660,17 @@ static int presence_row_hook(const struct HistoryMessage *msg, int reverse,
   return 0;
 }
 
-struct PresenceQueryFilter *presence_query_filter_open(
-    struct Client *requestor, const char *target, int effective_override,
-    int *rc_out)
+/** presence_query_filter_open for @a anchor (an account, or a session id
+ * when @a is_session; NULL: the requester has none).  An account with no
+ * usable record here filters everything out, or with @a none_unfiltered
+ * nothing (NULL, *rc_out 0). */
+static struct PresenceQueryFilter *query_filter_open_anchor(
+    const char *anchor, int is_session, const char *target,
+    int effective_override, int none_unfiltered, int *rc_out)
 {
   struct Channel *chptr;
-  const char *anchor;
-  int is_session = 0;
   struct PresenceQueryFilter *pf;
+  struct presence_record rec;
 
   if (rc_out)
     *rc_out = 0;
@@ -1681,7 +1684,6 @@ struct PresenceQueryFilter *presence_query_filter_open(
   if (chptr && (chptr->mode.exmode & EXMODE_PUBLICHISTORY))
     return NULL;
 
-  anchor = presence_anchor_for(requestor, &is_session);
   if (!anchor) {
     /* Mirrors presence_filter_messages: broken identity state fails
      * CLOSED.  The caller answers an empty, complete page. */
@@ -1693,23 +1695,55 @@ struct PresenceQueryFilter *presence_query_filter_open(
     return NULL;
   }
 
-  pf = (struct PresenceQueryFilter *)MyCalloc(1, sizeof(*pf));
-  ircd_strncpy(pf->channel, target, sizeof(pf->channel));
+  memset(&rec, 0, sizeof(rec));
   if (is_session) {
     struct presence_session_entry *e = session_find(anchor, target);
     if (e)
-      pf->rec = e->record;
+      rec = e->record;
     /* else: zero record -- no presence at all, nothing visible */
-  } else if (acct_load(anchor, target, &pf->rec) != 0) {
+  } else if (acct_load(anchor, target, &rec) != 0
+             || (rec.count == 0 && rec.open_since == 0)) {
     /* Store unavailable or no record: a zero record hides everything,
      * exactly as presence_was_present() answers 0 here. */
-    memset(&pf->rec, 0, sizeof(pf->rec));
+    if (none_unfiltered)
+      return NULL;
+    memset(&rec, 0, sizeof(rec));
   }
+
+  pf = (struct PresenceQueryFilter *)MyCalloc(1, sizeof(*pf));
+  ircd_strncpy(pf->channel, target, sizeof(pf->channel));
+  pf->rec = rec;
   pf->hook.fn = presence_row_hook;
   pf->hook.ctx = pf;
   if (rc_out)
     *rc_out = 1;
   return pf;
+}
+
+struct PresenceQueryFilter *presence_query_filter_open(
+    struct Client *requestor, const char *target, int effective_override,
+    int *rc_out)
+{
+  int is_session = 0;
+  const char *anchor = presence_anchor_for(requestor, &is_session);
+
+  return query_filter_open_anchor(anchor, is_session, target, effective_override,
+                                  0, rc_out);
+}
+
+struct PresenceQueryFilter *presence_query_filter_open_account(
+    const char *account, const char *target, int *rc_out)
+{
+  if (rc_out)
+    *rc_out = 0;
+  /* No usable record of the account here -- not replicated yet (the paced
+   * presence sync of a relinking store), unreadable, or of another size:
+   * this store cannot tell what it saw, and a zero record would hide every
+   * row.  It walks unfiltered, as for an unresolved requester before the
+   * token, and the origin filters what it is sent. */
+  if (!account || !account[0])
+    return NULL;
+  return query_filter_open_anchor(account, 0, target, 0, 1, rc_out);
 }
 
 struct HistoryRowFilter *presence_query_filter_hook(struct PresenceQueryFilter *pf)
