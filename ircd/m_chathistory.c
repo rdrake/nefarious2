@@ -4473,18 +4473,29 @@ void clear_server_ad(struct Client *server)
   history_recv_peers_linked(storage_peers_linked());
 }
 
-/** Re-flood every known storage advertisement to a newly linked peer,
- * on behalf of each ad's owner.  Only the owner self-advertises (CH A S
- * at END_OF_BURST_ACK), so a server already behind a hub was never made
+/** Both bursts with @a newpeer are done: our own storage ad, then every
+ * known storage advertisement re-flooded to it on behalf of each ad's
+ * owner.  Only the owner self-advertises, so a server already behind a hub was never made
  * known to a peer that links later -- its ad stays NULL there and it is
  * never federated to, an asymmetric look-alike of the SOLO condition
  * (audit 2026-09-06 #21).  Skips servers reached VIA the new peer (they
  * are on its side and it already knows them). */
-void chathistory_reflood_ads(struct Client *newpeer)
+void chathistory_link_ready(struct Client *newpeer)
 {
   int si;
   if (!newpeer || !IsServer(newpeer))
     return;
+  /* Ours first.  The retention tells the peer how far back our history
+   * really goes: the configured retention, or less once oldest-overall
+   * eviction left a coverage floor inside it (later changes go out as CH A
+   * R, chathistory_coverage_changed).  A trailing K says we answer CH Q K,
+   * the children request (W5 Task 14), unless CHATHISTORY_FED_CHILDREN is
+   * off.  Only when we store (CHATHISTORY_STORE), not just relay. */
+  if (feature_bool(FEAT_CHATHISTORY_STORE)) {
+    sendcmdto_one(&me, CMD_CHATHISTORY, newpeer, "A S %d%s", history_coverage_days(),
+                  feature_bool(FEAT_CHATHISTORY_FED_CHILDREN) ? " K" : "");
+    send_channel_advertisements(newpeer);   /* Layer 1: CH A F */
+  }
   for (si = 0; si < MAX_AD_SERVERS; si++) {
     struct ChathistoryAd *ad = server_ads[si];
     struct Client *owner;
@@ -5472,12 +5483,19 @@ static void redact_catchup_kick(unsigned int store_num)
 {
   char yxx[4];
   uint64_t wm;
-  int miss = 0;
+  int i, miss = 0;
   if (!feature_bool(FEAT_CHATHISTORY_FEDERATION) || !history_is_available())
     return;
+  inttobase64(yxx, (int)store_num, 2);
+  /* One catch-up per store at a time: in a netjoin its ad can reach us
+   * twice (relayed live, and again in a peer's reflood), and each is a
+   * return (ad_store_back). */
+  for (i = 0; i < MAX_FED_REQUESTS; i++)
+    if (fed_requests[i] && fed_requests[i]->completion_cb == complete_redact_catchup
+        && !strcmp(((struct RdxCatchup *)fed_requests[i]->cb_data)->store_yxx, yxx))
+      return;
   wm = history_redact_watermark_get();
-  if (!start_redact_catchup(inttobase64(yxx, (int)store_num, 2),
-                            wm > 60000 ? wm - 60000 : 0, 1, &miss) && miss)
+  if (!start_redact_catchup(yxx, wm > 60000 ? wm - 60000 : 0, 1, &miss) && miss)
     rdx_retry_arm((int)store_num, 0, "no free request slot");
 }
 
