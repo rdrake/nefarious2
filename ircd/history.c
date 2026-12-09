@@ -372,22 +372,48 @@ static int build_reply_index_prefix(char *buf, size_t bufsize,
 
 /* Stage a reply-index put on @a wb.  Flat-key encoding: the key embeds
  * the child msgid + timestamp.  Walking all children of a parent is a
- * prefix scan on target\0parent_msgid\0.  The value is one byte
- * (ri_link_value: 'R' for a REDACT link, @a redact; 'C' for any other),
- * so a redaction lookup reads the link off the index (W5 Task 15 fix
- * round 1).  An older build wrote it empty, and reads keys only. */
+ * prefix scan on target\0parent_msgid\0.  The value is one byte, @a link
+ * (RI_LINK_REDACT, RI_LINK_CHILD or RI_LINK_UNSHOWN), so a redaction lookup
+ * and the context attach read the link off the index (W5 Task 15 fix
+ * round 1; H10).  An older build wrote it empty, and reads keys only. */
 static void reply_index_put(struct db_writebatch *wb, const char *target,
                             const char *parent_msgid,
                             const char *timestamp, const char *child_msgid,
-                            int redact)
+                            char link)
 {
   char keybuf[CHANNELLEN + HISTORY_MSGID_LEN + HISTORY_TIMESTAMP_LEN + HISTORY_MSGID_LEN + 8];
-  char link = ri_link_value(redact);
   int klen = build_reply_index_key(keybuf, sizeof(keybuf),
                                    target, parent_msgid,
                                    timestamp, child_msgid);
   if (klen < 0) return;
   db_writebatch_put(wb, history_cf_reply, keybuf, (size_t)klen, &link, 1);
+}
+
+/* A REDACT of @a msgid is being stored in @a target: if @a msgid is a
+ * reaction (a TAGMSG with a +reply), its parent and its own timestamp into
+ * @a parent and @a ts, so its index entry under that parent can be marked
+ * RI_LINK_UNSHOWN with the REDACT (H10: a redacted reaction costs the
+ * context attach no read).  Only an entry the index holds now: the key is
+ * the one the reaction was stored under.  @return 1 when marked, else 0. */
+static int redacted_reaction_link(const char *target, const char *msgid,
+                                  char parent[HISTORY_MSGID_LEN],
+                                  char ts[HISTORY_TIMESTAMP_LEN])
+{
+  struct HistoryMessage *m = NULL;
+  char keybuf[CHANNELLEN + HISTORY_MSGID_LEN + HISTORY_TIMESTAMP_LEN + HISTORY_MSGID_LEN + 8];
+  int klen, found = 0;
+
+  if (history_lookup_message(target, msgid, &m) != 0 || !m)
+    return 0;
+  if (m->type == HISTORY_TAGMSG
+      && extract_reply_tag(m->client_tags, parent, HISTORY_MSGID_LEN) && parent[0]) {
+    ircd_strncpy(ts, m->timestamp, HISTORY_TIMESTAMP_LEN);
+    klen = build_reply_index_key(keybuf, sizeof keybuf, target, parent, ts, msgid);
+    found = klen > 0
+        && db_exists(history_db_env, history_cf_reply, keybuf, (size_t)klen, NULL) == DB_OK;
+  }
+  history_free_messages(m);
+  return found;
 }
 
 /*
@@ -1507,6 +1533,9 @@ int history_store_message(const char *msgid, const char *timestamp,
    * record all take them from here. */
   char reply_parent[HISTORY_MSGID_LEN];
   char redact_parent[HISTORY_MSGID_LEN];
+  /* A redacted reaction's own parent and timestamp: its index entry is
+   * marked unshown in this batch (redacted_reaction_link). */
+  char gone_parent[HISTORY_MSGID_LEN], gone_ts[HISTORY_TIMESTAMP_LEN];
   const char *redact_reason = "";
   struct history_trim_row trow;
   /* The storage op that failed, logged once the store gives up. */
@@ -1600,13 +1629,18 @@ int history_store_message(const char *msgid, const char *timestamp,
       if (*redact_reason == ':') redact_reason++;
     }
   }
-
   /* The prepare -- the re-store check on by_time and the record -- runs
    * again on the retry after an emergency eviction: that slice may have
    * deleted this row's own by_time row (a re-stored old row is among the
    * oldest overall), and a retry that kept the first check's "indexed
    * already" would put the messages row back unindexed and uncounted. */
 store_retry:
+  /* Looked up again on the retry: the eviction may have taken the
+   * reaction, whose index entry then is gone too. */
+  gone_parent[0] = '\0';
+  if (redact_parent[0]
+      && !redacted_reaction_link(target, redact_parent, gone_parent, gone_ts))
+    gone_parent[0] = '\0';
   rc = history_trim_row_prepare(&trow, timestamp, target, msgid, owner,
                                 redact_parent[0] ? HTC_F_REDACT : 0,
                                 reply_parent, redact_parent, &read_rc);
@@ -1691,9 +1725,14 @@ store_retry:
    * Flat-key encoding (target\0parent\0timestamp\0child) makes this
    * backend-agnostic — no DUPSORT needed. */
   if (reply_parent[0])
-    reply_index_put(wb, target, reply_parent, timestamp, msgid, 0);
+    reply_index_put(wb, target, reply_parent, timestamp, msgid,
+                    type == HISTORY_TAGMSG || type == HISTORY_REDACT
+                    ? RI_LINK_CHILD : RI_LINK_UNSHOWN);   /* H10 */
   if (redact_parent[0]) {
-    reply_index_put(wb, target, redact_parent, timestamp, msgid, 1);
+    reply_index_put(wb, target, redact_parent, timestamp, msgid, RI_LINK_REDACT);
+    if (gone_parent[0])
+      reply_index_put(wb, target, gone_parent, gone_ts, redact_parent,
+                      RI_LINK_UNSHOWN);
     /* Catch-up index (design B): time-ordered so an absent store can
      * ask for redactions since T on return.  Same batch as the row; keyed
      * at the row's own time (trow.ms), which the trim delete reads back
@@ -4803,12 +4842,74 @@ int history_is_available(void)
   return history_available;
 }
 
+/** The msgids of a list being attached to, each once: an open-addressed
+ * table of pointers into the rows (which outlive it), grown at half full.
+ * Replaces a rescan of the whole list for every child (H10). */
+struct msgid_set {
+  const char **slot;
+  size_t cap, n;
+};
+
+static size_t msgid_set_hash(const char *s)
+{
+  size_t h = 2166136261u;
+
+  for (; *s; s++)
+    h = (h ^ (unsigned char)*s) * 16777619u;
+  return h;
+}
+
+/** Put @a id in @a set.  @return 1 when it was not there, else 0. */
+static int msgid_set_add(struct msgid_set *set, const char *id)
+{
+  size_t i;
+
+  if (2 * (set->n + 1) > set->cap) {
+    struct msgid_set grown = { NULL, set->cap ? 2 * set->cap : 64, 0 };
+
+    grown.slot = (const char **)MyCalloc(grown.cap, sizeof(*grown.slot));
+    for (i = 0; i < set->cap; i++)
+      if (set->slot[i])
+        (void)msgid_set_add(&grown, set->slot[i]);
+    MyFree(set->slot);
+    *set = grown;
+  }
+  for (i = msgid_set_hash(id) & (set->cap - 1); set->slot[i];
+       i = (i + 1) & (set->cap - 1))
+    if (strcmp(set->slot[i], id) == 0)
+      return 0;
+  set->slot[i] = id;
+  set->n++;
+  return 1;
+}
+
+static int msgid_set_has(const struct msgid_set *set, const char *id)
+{
+  size_t i;
+
+  if (!set->cap)
+    return 0;
+  for (i = msgid_set_hash(id) & (set->cap - 1); set->slot[i];
+       i = (i + 1) & (set->cap - 1))
+    if (strcmp(set->slot[i], id) == 0)
+      return 1;
+  return 0;
+}
+
 int history_attach_context(const char *target, struct HistoryMessage *messages)
+{
+  return history_attach_context_max(target, messages, HISTORY_CTX_PER_PARENT,
+                                    HISTORY_CTX_BUDGET);
+}
+
+int history_attach_context_max(const char *target, struct HistoryMessage *messages,
+                               int per_parent, int budget)
 {
   struct db_snapshot *snap;
   struct db_iter *ri_it;
   struct HistoryMessage *msg;
-  int added = 0;
+  struct msgid_set ids = { NULL, 0, 0 };
+  int added = 0, reads = 0;
   int rc;
 
   if (!history_available || !messages)
@@ -4826,14 +4927,32 @@ int history_attach_context(const char *target, struct HistoryMessage *messages)
     return 0;
   }
 
+  for (msg = messages; msg; msg = msg->next)
+    (void)msgid_set_add(&ids, msg->msgid);
+
   /* One iterator per message, bounded to exactly that message's
    * children (history_prefix_iter): most messages have none, and an
    * unbounded seek for a childless parent walked on through whatever
    * came next -- the dead run of another server's aged-out children in
-   * this target, or the next target's. */
+   * this target, or the next target's.
+   *
+   * What it fetches from the store is bounded (H10): @a budget fetches in
+   * all of children other than REDACTs, each charged as it is fetched, and
+   * a parent's children are read until @a per_parent of them other than
+   * REDACTs are attached.  A link marked never shown (a reply, a reaction
+   * since redacted: RI_LINK_UNSHOWN) is not fetched at all, so neither a
+   * thread nor a crowd of redacted reactions spends anything.  A reply
+   * indexed before that mark is fetched but never attached: it spends the
+   * budget, not the root's own bound.  The index says which links are
+   * REDACTs, and those are always fetched: one hides its parent.  A legacy link (no
+   * type in the index) past either bound is still fetched, for a REDACT
+   * alone: it may be one, and no one can add legacy links after the
+   * upgrade, so their number is fixed.  The walk of the index itself is
+   * not bounded: a REDACT can come after any number of other links, and
+   * every link of the row is visited to find it. */
   for (msg = messages; msg; msg = msg->next) {
     char prefix[CHANNELLEN + HISTORY_MSGID_LEN + 4];
-    int plen;
+    int plen, here = 0;
 
     /* Skip context messages themselves (don't attach context to context) */
     if (msg->is_context)
@@ -4859,12 +4978,31 @@ int history_attach_context(const char *target, struct HistoryMessage *messages)
       const char *child_part;
       const char *sep;
       size_t ts_len, mid_len;
+      int redact_only = 0, charged;
       char child_ts[HISTORY_TIMESTAMP_LEN];
       char child_mid[HISTORY_MSGID_LEN];
 
       if (klen <= (size_t)plen ||
           memcmp(kbase, prefix, plen) != 0)
         break;
+      {
+        size_t vlen = 0;
+        const void *vbase = db_iter_value(ri_it, &vlen);
+        enum ri_link link = ri_link_kind(vbase, vlen);
+
+        /* A reply, or a reaction since redacted: never shown, so never
+         * fetched (H10). */
+        if (link == RI_LINK_NOT_SHOWN)
+          goto next_child;
+        /* Charged just before the fetch (below), so a link that costs no
+         * read -- one already in the list, a bad key -- spends nothing. */
+        if (link != RI_LINK_IS_REDACT && (here >= per_parent || reads >= budget)) {
+          if (link == RI_LINK_NOT_REDACT)
+            goto next_child;
+          redact_only = 1;   /* legacy: read for a REDACT alone */
+        }
+        charged = link != RI_LINK_IS_REDACT && !redact_only;
+      }
 
       /* The bytes after prefix are: timestamp\0child_msgid */
       child_part = (const char *)kbase + plen;
@@ -4879,8 +5017,6 @@ int history_attach_context(const char *target, struct HistoryMessage *messages)
         char main_keybuf[CHANNELLEN + HISTORY_TIMESTAMP_LEN + HISTORY_MSGID_LEN + 8];
         int main_keylen;
         struct HistoryMessage *ctx;
-        int dup_found = 0;
-        struct HistoryMessage *dup;
         struct db_val main_val = { NULL, 0 };
         int grc;
 
@@ -4889,20 +5025,17 @@ int history_attach_context(const char *target, struct HistoryMessage *messages)
         memcpy(child_mid, sep + 1, mid_len);
         child_mid[mid_len] = '\0';
 
-        /* Check if this child msgid is already in the primary list (avoid dup) */
-        for (dup = messages; dup; dup = dup->next) {
-          if (strcmp(dup->msgid, child_mid) == 0) {
-            dup_found = 1;
-            break;
-          }
-        }
-        if (dup_found)
+        /* Already in the list (a row of the page, or a child of another
+         * parent): not again. */
+        if (msgid_set_has(&ids, child_mid))
           goto next_child;
 
         /* Fetch the full message from main CF */
         main_keylen = build_key(main_keybuf, sizeof(main_keybuf), target, child_ts, child_mid);
         if (main_keylen < 0)
           goto next_child;
+        if (charged)
+          reads++;   /* every fetch, a reply's included: the work bound */
 
         grc = db_get(history_db_env, history_cf_messages,
                      main_keybuf, main_keylen, snap, &main_val);
@@ -4932,7 +5065,8 @@ int history_attach_context(const char *target, struct HistoryMessage *messages)
          * context: spliced after its parent it arrived out of order,
          * uncounted, and then again as itself on the page that held it
          * (2026-09-05). */
-        if (ctx->type != HISTORY_TAGMSG && ctx->type != HISTORY_REDACT) {
+        if ((ctx->type != HISTORY_TAGMSG && ctx->type != HISTORY_REDACT)
+            || (redact_only && ctx->type != HISTORY_REDACT)) {
           MyFree(ctx);
           goto next_child;
         }
@@ -4942,6 +5076,9 @@ int history_attach_context(const char *target, struct HistoryMessage *messages)
         ircd_strncpy(ctx->timestamp, child_ts, sizeof(ctx->timestamp));
         ircd_strncpy(ctx->msgid, child_mid, sizeof(ctx->msgid));
         ctx->is_context = 1;
+        (void)msgid_set_add(&ids, ctx->msgid);
+        if (charged)
+          here++;   /* the per-row bound counts what is shown, not replies */
 
         /* Splice in after the parent AND after the context already hung
          * on it: the index walks children in time order, and inserting
@@ -4964,6 +5101,7 @@ next_child:
   }
 
   db_snapshot_destroy(snap);
+  MyFree(ids.slot);
   return added;
 }
 
@@ -5050,7 +5188,7 @@ static int message_is_redacted_in(struct db_snapshot *snap, const char *target,
         redacted = 1;
         continue;
       }
-      if (link == RI_LINK_NOT_REDACT)
+      if (link == RI_LINK_NOT_REDACT || link == RI_LINK_NOT_SHOWN)
         continue;
     }
     /* A legacy entry: read the child row, and count it. */
