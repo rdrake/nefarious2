@@ -91,8 +91,14 @@ void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
 }
 
 void debug(int level, const char *form, ...) {}
-int feature_int(enum Feature feat) { return 0; }
-int feature_bool(enum Feature feat) { return feat == FEAT_CHATHISTORY_STORE; }
+static int timeout;               /**< FEAT_CHATHISTORY_TIMEOUT */
+int feature_int(enum Feature feat) { return feat == FEAT_CHATHISTORY_TIMEOUT ? timeout : 0; }
+static int children_on;           /**< FEAT_CHATHISTORY_FED_CHILDREN */
+int feature_bool(enum Feature feat)
+{
+  return feat == FEAT_CHATHISTORY_STORE
+         || (feat == FEAT_CHATHISTORY_FED_CHILDREN && children_on);
+}
 
 void history_free_messages(struct HistoryMessage *list)
 {
@@ -143,8 +149,8 @@ static int auto_owe;
 
 /* What the handler sent (sendcmdto_one, below). */
 static int nsends, sends_expected;
-static char last_send[512];
-static struct Client *last_send_to;
+static char sent[8][512];        /**< what sendcmdto_one sent, the first 8 */
+static struct Client *sent_to[8];
 
 static int setup(void **state)
 {
@@ -741,10 +747,148 @@ static void a_query_for_a_store_gone_from_here_is_dropped(void **state)
    * but that store (fed_reply_request). */
   assert_int_equal(ms_chathistory(&hub, &hub, 8, parv), 0);
   assert_int_equal(nsends, 1);
-  assert_ptr_equal(last_send_to, &hub);
-  assert_string_equal(last_send, "E ABq9.IJ 0 U");
+  assert_ptr_equal(sent_to[0], &hub);
+  assert_string_equal(sent[0], "E ABq9.IJ 0 U");
   /* A children request's '+' line is not its last: no E for it. */
   assert_int_equal(ms_chathistory(&hub, &hub, 12, kmore), 0);
+  sends_expected = 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* The children of a row only a peer holds (H2)                         */
+/* ------------------------------------------------------------------ */
+
+static int received;             /**< history_recv_covers() */
+
+static struct HistoryMessage *a_row(const char *msgid, const char *ts)
+{
+  struct HistoryMessage *m = MyCalloc(1, sizeof(*m));
+
+  strcpy(m->msgid, msgid);
+  strcpy(m->timestamp, ts);
+  strcpy(m->target, "#chan");
+  m->type = HISTORY_PRIVMSG;
+  return m;
+}
+
+/** X and Y advertise storage with K. */
+static void stores_answer_children(void)
+{
+  struct Client *s[] = { &store_x, &store_y };
+  int i;
+
+  for (i = 0; i < 2; i++) {
+    struct ChathistoryAd *ad = get_server_ad(s[i]);
+    ad->has_advertisement = 1;
+    ad->is_storage_server = 1;
+    ad->features |= CH_AD_CHILDREN;
+  }
+}
+
+/** A channel page that asked X and Y, and X for the children of its own
+ * row L; Y's page brought P, a row this server never had. */
+static void a_page_with_a_peer_only_row(void)
+{
+  children_on = 1;
+  received = 0;
+  stores_answer_children();
+  req->leg.derive = 1;
+  req->limit = 10;
+  strcpy(req->client_yxx, "ABAAC");
+  req->local_msgs = a_row("L", "1700000002.000");
+  req->leg.msgs = a_row("P", "1700000001.000");
+  req->leg.rows = 1;
+  req->k_ids = MyMalloc(sizeof(req->k_ids[0]));
+  strcpy(req->k_ids[0], "L");
+  req->k_id_count = 1;
+  asked_x_and_y();
+}
+
+/** Both legs in, the second children request goes out: P's children are
+ * asked of every K-capable store, on the same leg, and the page waits for
+ * them; their E completes it, and nothing is asked a third time. */
+static void a_peer_only_row_s_children_are_asked_for(void **state)
+{
+  a_page_with_a_peer_only_row();
+  e_line(&hub, &store_x, REQID, NULL);
+  e_line(&hub, &store_x, REQID "K", NULL);
+  assert_int_equal(nsends, 0);
+  e_line(&hub, &store_y, REQID, NULL);
+  assert_int_equal(completions, 0);
+  assert_int_equal(nsends, 2);
+  assert_ptr_equal(sent_to[0], &store_x);
+  assert_string_equal(sent[0], "Q #chan K * 500 ABq1K.CD CD * PABAAC 0 :P");
+  assert_ptr_equal(sent_to[1], &store_y);
+  assert_string_equal(sent[1], "Q #chan K * 500 ABq1K.EF EF * PABAAC 0 :P");
+  assert_int_equal(req->k_pending, 2);
+  assert_true(fed_k_listed(req, "P"));
+  assert_true(fed_k_listed(req, "L"));
+  e_line(&hub, &store_y, REQID "K", NULL);
+  assert_int_equal(completions, 0);
+  e_line(&hub, &store_x, REQID "K", NULL);
+  assert_int_equal(completions, 1);
+  assert_int_equal(nsends, 2);
+  sends_expected = 2;
+}
+
+/** Nothing to ask: P's context range was received here (so were its
+ * children), or the page is federated for its own rows' context only (P
+ * is not on it), or children are not asked for at all.  The last E
+ * completes the page. */
+static void no_second_children_request_when_none_is_wanted(void **state)
+{
+  int c;
+
+  for (c = 0; c < 3; c++) {
+    a_page_with_a_peer_only_row();
+    if (c == 0)
+      received = 1;
+    else if (c == 1)
+      req->context_only = 1;
+    else
+      children_on = 0;
+    e_line(&hub, &store_x, REQID, NULL);
+    e_line(&hub, &store_x, REQID "K", NULL);
+    e_line(&hub, &store_y, REQID, NULL);
+    assert_int_equal(nsends, 0);
+    assert_int_equal(completions, 1);
+    free_fed_request(req);
+    request_starts();
+  }
+}
+
+/** Round one settled by a departure, not an E: Y leaves owing its page,
+ * the request's timer is moved to now, and when it fires the peers' rows'
+ * children are still asked (of X: Y is gone), the timer moved back to
+ * the deadline the request started with (not one a rehash since would
+ * give); X's E then completes the page. */
+static void a_departure_that_ends_round_one_still_asks_for_children(void **state)
+{
+  struct Event ev;
+
+  a_page_with_a_peer_only_row();
+  timeout = 9;                          /* rehashed since the request started */
+  req->deadline = CurrentTime + 5;
+  e_line(&hub, &store_x, REQID, NULL);
+  e_line(&hub, &store_x, REQID "K", NULL);
+  clear_server_ad(&store_y);
+  assert_int_equal(timer_chgs, 1);
+  assert_int_equal(nsends, 0);
+
+  memset(&ev, 0, sizeof(ev));
+  ev.ev_type = ET_EXPIRE;
+  ev.ev_gen.gen_timer = &req->timer;
+  t_data(&req->timer) = req;
+  fed_timeout_callback(&ev);
+  assert_int_equal(nsends, 1);
+  assert_ptr_equal(sent_to[0], &store_x);
+  assert_string_equal(sent[0], "Q #chan K * 500 ABq1K.CD CD * PABAAC 0 :P");
+  assert_int_equal(timer_chgs, 2);
+  assert_int_equal(timer_chg_to, CurrentTime + 5);
+  assert_int_equal(completions, 0);
+  e_line(&hub, &store_x, REQID "K", NULL);
+  assert_int_equal(completions, 1);
+  timeout = 0;
   sends_expected = 1;
 }
 
@@ -769,6 +913,9 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_store_not_waited_for_changes_nothing, setup, teardown),
     cmocka_unit_test_setup_teardown(the_last_asked_store_leaving_completes_the_page, setup, teardown),
     cmocka_unit_test_setup_teardown(a_query_for_a_store_gone_from_here_is_dropped, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_peer_only_row_s_children_are_asked_for, setup, teardown),
+    cmocka_unit_test_setup_teardown(no_second_children_request_when_none_is_wanted, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_departure_that_ends_round_one_still_asks_for_children, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
@@ -786,7 +933,15 @@ static void never(const char *what)
 }
 
 char *history_forward_split(char *p0, char **p1) { *p1 = NULL; return p0; }
-const char *inttobase64(char *p0, unsigned int p1, unsigned int p2) { never("inttobase64"); }
+/* The inverse of base64toint, below. */
+const char *inttobase64(char *p0, unsigned int p1, unsigned int p2)
+{
+  static const char *const known[] = { "AB", "CD", "EF", "GH", "IJ" };
+
+  if (p2 != 2 || p1 < 1 || p1 > 5)
+    never("inttobase64");
+  return strcpy(p0, known[p1 - 1]);
+}
 const char *presence_anchor_for(const struct Client *p0, int *p1) { never("presence_anchor_for"); }
 enum rdx_retry rdx_retry_decide(enum rdx_wm p0, int p1) { never("rdx_retry_decide"); }
 enum rdx_wm rdx_watermark_decide(int p0, int p1, int p2, int p3, uint64_t p4, uint64_t p5, uint64_t *p6) { never("rdx_watermark_decide"); }
@@ -844,7 +999,12 @@ size_t client_find_by_session_id(const char *p0, struct Client **p1, size_t p2) 
 struct Channel *hSeekChannel(const char *p0) { return NULL; }
 struct Client *findNUser(const char *p0) { never("findNUser"); }
 struct Client *hSeekClient(const char *p0, int p1) { never("hSeekClient"); }
-struct ConfItem *find_conf_byhost(struct SLink *p0, const char *p1, int p2) { never("find_conf_byhost"); }
+struct ConfItem *find_conf_byhost(struct SLink *p0, const char *p1, int p2) { return NULL; }
+/* A peer row's context range (fed_ctx_received): received or not. */
+int history_recv_covers(const char *p0, uint64_t p1, uint64_t p2) { return received; }
+int history_recv_peer_missing(void) { return 0; }
+uint64_t history_live_floor_ms(void) { return 0; }
+uint64_t history_recv_now_ms(void) { return (uint64_t)CurrentTime * 1000ULL; }
 struct HistoryRedactLookup *history_redact_lookup_open(void) { never("history_redact_lookup_open"); }
 struct HistoryRowFilter *presence_query_filter_hook(struct PresenceQueryFilter *p0) { never("presence_query_filter_hook"); }
 struct HistoryView *history_view_open(void) { never("history_view_open"); }
@@ -853,7 +1013,7 @@ struct PmNickMap *replay_pm_nick_map(struct Client *p0) { never("replay_pm_nick_
 struct PresenceQueryFilter *presence_query_filter_open(struct Client *p0, const char *p1, int p2, int *p3) { never("presence_query_filter_open"); }
 struct Timer *timer_init(struct Timer *p0) { never("timer_init"); }
 time_t history_live_incarnation(const char *p0) { never("history_live_incarnation"); }
-time_t stale_limit(void) { never("stale_limit"); }
+time_t stale_limit(void) { return 14 * 86400; }
 uint64_t history_parse_ms(const char *p0) { never("history_parse_ms"); }
 uint64_t history_redact_watermark_get(void) { never("history_redact_watermark_get"); }
 /* The stores' table indexes (server_ad_index): any distinct numbers. */
@@ -888,16 +1048,19 @@ void replay_pm_nick_map_free(struct PmNickMap *p0) { never("replay_pm_nick_map_f
 void replay_start_batch(struct Client *p0, const char *p1, struct HistoryMessage *p2, int p3, int p4, const char *p5, int p6, const char *p7, unsigned int p8) { never("replay_start_batch"); }
 void send_isupport_update(void) { }
 /* What the handler sent (sendcmdto_one): every case sends nothing unless
- * it says how much (sends_expected), checked at teardown. */
+ * it says how much (sends_expected), checked at teardown.  The first 8
+ * lines are kept. */
 void sendcmdto_one(struct Client *p0, const char *p1, const char *p2, struct Client *p3, const char *p4, ...)
 {
   va_list ap;
 
   (void)p0; (void)p1; (void)p2;
-  va_start(ap, p4);
-  vsnprintf(last_send, sizeof(last_send), p4, ap);
-  va_end(ap);
-  last_send_to = p3;
+  if (nsends < 8) {
+    va_start(ap, p4);
+    vsnprintf(sent[nsends], sizeof(sent[0]), p4, ap);
+    va_end(ap);
+    sent_to[nsends] = p3;
+  }
   nsends++;
 }
 void sendcmdto_one_ctags(struct Client *p0, const char *p1, const char *p2, struct Client *p3, uint64_t p4, const char *p5, const char *p6, const char *p7, ...) { never("sendcmdto_one_ctags"); }
