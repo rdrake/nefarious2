@@ -1066,135 +1066,6 @@ int metadata_account_foreach_version(const char *account,
   return visited;
 }
 
-/** See include/metadata.h. */
-/** The key part of @a it's entry under @a prefix (@a len set), or NULL
- * once it is past the prefix. */
-static const char *walk_key(struct db_iter *it, const char *prefix,
-                            size_t prefixlen, size_t *len)
-{
-  const char *k;
-  size_t klen;
-
-  if (!db_iter_valid(it))
-    return NULL;
-  k = (const char *)db_iter_key(it, &klen);
-  if (klen < prefixlen || memcmp(k, prefix, prefixlen) != 0)
-    return NULL;
-  *len = klen - prefixlen;
-  return k + prefixlen;
-}
-
-/** See include/metadata.h.  Both column families are walked side by
- * side in key order: a value row with its clock row is a live row, a
- * value row alone one stored before stamps (0.0.0, as
- * metadata_account_foreach_version reads it), a tombstone clock row alone
- * a deleted key. */
-int metadata_account_foreach_version_after(const char *account,
-                     const char *after,
-                     int (*cb)(const char *key, const struct md_version *v, void *arg),
-                     void *arg)
-{
-  struct db_iter *vit, *cit;
-  char seek[CHANNELLEN + 2 + 160];
-  size_t prefixlen, afterlen;
-  int visited = 0;
-
-  if (!metadata_lmdb_available || !account || !after || !cb)
-    return -1;
-
-  prefixlen = strlen(account);
-  afterlen = strlen(after);
-  if (prefixlen > CHANNELLEN || afterlen >= 160)
-    return -1;
-  db_casefold_bytes(seek, account, prefixlen);
-  seek[prefixlen++] = KEY_SEP;
-  db_casefold_bytes(seek + prefixlen, after, afterlen);
-
-  vit = db_iter_open(metadata_db_env, metadata_cf, /*snap=*/NULL);
-  cit = db_iter_open(metadata_db_env, metadata_clock_cf, /*snap=*/NULL);
-  if (!vit || !cit) {
-    if (vit)
-      db_iter_close(vit);
-    if (cit)
-      db_iter_close(cit);
-    return -1;
-  }
-  db_iter_seek(vit, seek, prefixlen + afterlen);
-  db_iter_seek(cit, seek, prefixlen + afterlen);
-
-  for (;;) {
-    size_t vl = 0, cl = 0, kl;
-    const char *vk = walk_key(vit, seek, prefixlen, &vl);
-    const char *ck = walk_key(cit, seek, prefixlen, &cl);
-    const char *k;
-    int cmp, have_clock = 0, tombstone = 0, vis = METADATA_VIS_PUBLIC;
-    char keybuf[160];
-    char valbuf[METADATA_VALUE_LEN];
-    struct md_stamp st = { 0, 0, 0 };
-    struct md_version v;
-
-    if (!vk && !ck)
-      break;
-    if (!vk)
-      cmp = 1;
-    else if (!ck)
-      cmp = -1;
-    else {
-      cmp = memcmp(vk, ck, vl < cl ? vl : cl);
-      if (!cmp)
-        cmp = vl < cl ? -1 : vl > cl ? 1 : 0;
-    }
-    k = cmp <= 0 ? vk : ck;
-    kl = cmp <= 0 ? vl : cl;
-    if (cmp >= 0) {
-      size_t cvlen;
-      const void *cvbuf = db_iter_value(cit, &cvlen);
-
-      have_clock = md_clock_decode((const char *)cvbuf, cvlen, &st,
-                                   &tombstone) == 0;
-    }
-
-    memset(&v, 0, sizeof(v));
-    v.vis = METADATA_VIS_PUBLIC;
-    if ((kl == afterlen && memcmp(k, seek + prefixlen, afterlen) == 0)
-        || kl >= sizeof(keybuf))
-      v.vlen = (size_t)-1;   /* the key resumed after, or too long: skip */
-    else {
-      memcpy(keybuf, k, kl);
-      keybuf[kl] = '\0';
-    }
-
-    if (cmp <= 0)
-      db_iter_next(vit);
-    if (cmp >= 0)
-      db_iter_next(cit);
-    if (v.vlen == (size_t)-1)
-      continue;
-
-    if (cmp <= 0) {   /* a value row */
-      if (metadata_account_get_vis(account, keybuf, valbuf, sizeof(valbuf),
-                                   &vis) != 0)
-        continue;   /* expired TTL row or decode error */
-      if (have_clock && !tombstone)
-        v.st = st;  /* else stored before stamps: 0.0.0 */
-      v.vis = vis;
-      v.value = valbuf;
-      v.vlen = strlen(valbuf);
-    } else if (have_clock && tombstone) {
-      v.st = st;
-      v.tombstone = 1;
-    } else
-      continue;     /* a live stamp with no value row: nothing to send */
-
-    visited++;
-    if (cb(keybuf, &v, arg) != 0)
-      break;
-  }
-  db_iter_close(vit);
-  db_iter_close(cit);
-  return visited;
-}
-
 /*
  * Read Marker API (IRCv3 draft/read-marker)
  *
@@ -1943,7 +1814,6 @@ int metadata_account_put_versioned(const char *account, const char *key, const c
 int metadata_account_get_version(const char *account, const char *key, struct md_version *out, char *valbuf, size_t vlen) { (void)account; (void)key; (void)out; (void)valbuf; (void)vlen; return -1; }
 int metadata_account_merge(const char *account, const char *key, const struct md_version *in) { (void)account; (void)key; (void)in; return -1; }
 int metadata_account_foreach_version(const char *account, int (*cb)(const char *key, const struct md_version *v, void *arg), void *arg) { (void)account; (void)cb; (void)arg; return -1; }
-int metadata_account_foreach_version_after(const char *account, const char *after, int (*cb)(const char *key, const struct md_version *v, void *arg), void *arg) { (void)account; (void)after; (void)cb; (void)arg; return -1; }
 int metadata_readmarker_get(const char *account, const char *target, char *timestamp) { (void)account; (void)target; (void)timestamp; return -1; }
 int metadata_readmarker_set(const char *account, const char *target, const char *timestamp) { (void)account; (void)target; (void)timestamp; return -1; }
 int metadata_readmarker_foreach(const char *account, int (*cb)(const char *target, const char *ts, void *arg), void *arg) { (void)account; (void)cb; (void)arg; return -1; }
@@ -2911,11 +2781,11 @@ int metadata_key_clearable(const char *key)
   return key && !metadata_key_is_server_managed(key) && md_key_replicable(key);
 }
 
-/** The account's CLEAR floor: an internal key, never on the wire
- * (md_key_replicable() refuses '$'), never listed or lazily loaded (its
- * row is a clock-CF tombstone, no value row), purged with the tombstones
+/* The account's CLEAR floor (MD_KEY_CLEAR_FLOOR): an internal key, on the
+ * wire only through mdsync_floor_send() (md_key_replicable() refuses '$'),
+ * never listed or lazily loaded (its row is a clock-CF tombstone, no
+ * value row), purged with the tombstones
  * (metadata_account_purge_old_tombstones()). */
-#define MD_KEY_CLEAR_FLOOR "$cleared"
 
 /** See include/metadata.h. */
 int metadata_account_floor_get(const char *account, struct md_stamp *out)
@@ -2933,20 +2803,23 @@ int metadata_account_floor_get(const char *account, struct md_stamp *out)
 }
 
 /** See include/metadata.h. */
-void metadata_account_floor_raise(const char *account, const struct md_stamp *tc)
+int metadata_account_floor_raise(const char *account, const struct md_stamp *tc)
 {
   struct md_stamp floor;
   int have;
 
   if (!account || !tc || !metadata_lmdb_is_available())
-    return;
+    return 0;
   have = metadata_account_floor_get(account, &floor);
   if (!md_floor_raises(have ? &floor : NULL, tc))
-    return;
+    return 0;
   if (metadata_account_put_versioned(account, MD_KEY_CLEAR_FLOOR, NULL,
-                                     METADATA_VIS_PUBLIC, tc) < 0)
+                                     METADATA_VIS_PUBLIC, tc) < 0) {
     log_write(LS_SYSTEM, L_WARNING, 0,
               "metadata: could not record the CLEAR floor of %s", account);
+    return -1;
+  }
+  return 1;
 }
 
 /** The floor's life: the tombstones' (tombstone_lifetime(); 0: forever,
@@ -3202,8 +3075,10 @@ static void prereg_clear_keys(void *arg, const struct md_stamp *st,
   struct prereg_merge_ctx *c = arg;
 
   /* The floor first: a row older than the CLEAR that a peer answers the
-   * login's pull with (or bursts later) is taken as a tombstone at it. */
-  metadata_account_floor_raise(c->account, st);
+   * login's pull with (or bursts later) is taken as a tombstone at it;
+   * and the peers raise theirs (M4). */
+  if (metadata_account_floor_raise(c->account, st) == 1)
+    mdsync_floor_send(NULL, '=', c->account, st);
   metadata_account_clear_keys(c->account, each, each_arg);
   /* Then, on a revive only, what the ghost holds in memory with no row in
    * the store: its memory is the session's, as a CLEAR after registration
@@ -3843,17 +3718,32 @@ void metadata_free_entry_list(struct MetadataEntry *head)
 }
 
 /** See include/metadata.h. */
-void metadata_channel_floor_raise(struct Channel *chptr, const struct md_stamp *st)
+int metadata_channel_floor_raise(struct Channel *chptr, const struct md_stamp *st)
+{
+  struct MetadataEntry *e;
+  int raised = 0;
+
+  if (!chptr || !st)
+    return 0;
+  e = chan_dead_find(chptr, MD_KEY_CLEAR_FLOOR);
+  if (md_floor_raises(e ? &e->st : NULL, st)) {
+    chan_dead_put(chptr, MD_KEY_CLEAR_FLOOR, st);
+    raised = 1;
+  }
+  if (chan_stored(chptr) && metadata_account_floor_raise(chptr->chname, st) == 1)
+    raised = 1;
+  return raised;
+}
+
+/** See include/metadata.h. */
+int metadata_channel_floor_get(struct Channel *chptr, struct md_stamp *out)
 {
   struct MetadataEntry *e;
 
-  if (!chptr || !st)
-    return;
-  e = chan_dead_find(chptr, MD_KEY_CLEAR_FLOOR);
-  if (md_floor_raises(e ? &e->st : NULL, st))
-    chan_dead_put(chptr, MD_KEY_CLEAR_FLOOR, st);
-  if (chan_stored(chptr))
-    metadata_account_floor_raise(chptr->chname, st);
+  if (!chptr || !out || !(e = chan_dead_find(chptr, MD_KEY_CLEAR_FLOOR)))
+    return 0;
+  *out = e->st;
+  return 1;
 }
 
 /** See include/metadata.h. */
@@ -3861,13 +3751,11 @@ int metadata_channel_floor_converts(struct Channel *chptr, const char *key,
                                     const struct md_version *in,
                                     struct md_stamp *floor)
 {
-  struct MetadataEntry *e;
-
   if (!chptr || !in || in->tombstone || !floor || !metadata_key_clearable(key))
     return 0;
-  if ((e = chan_dead_find(chptr, MD_KEY_CLEAR_FLOOR)))
-    *floor = e->st;
-  else if (!chan_stored(chptr) || !metadata_account_floor_get(chptr->chname, floor))
+  if (!metadata_channel_floor_get(chptr, floor)
+      && (!chan_stored(chptr)
+          || !metadata_account_floor_get(chptr->chname, floor)))
     return 0;
   return md_floor_converts(floor, in, 1, (uint64_t)CurrentTime, floor_ttl());
 }
