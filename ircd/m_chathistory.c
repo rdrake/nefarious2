@@ -1437,7 +1437,6 @@ static struct FedRequest *start_fed_query_ex(struct Client *sptr, const char *ta
                                               int own_label);
 static void fed_request_set_why(struct FedRequest *req, int why, int partial);
 static int count_storage_servers(const char *target, time_t query_time);
-static int is_ulined_server(struct Client *server);
 static void fed_timeout_callback(struct Event *ev);
 
 /* Forward declarations for auto-replay federation */
@@ -1525,66 +1524,341 @@ static struct ChathistoryAd *server_ads[MAX_AD_SERVERS];
  * covers the time it was away.  A closed interval keeps the floor rule
  * above, however old.  Nothing else changes for an interval younger than
  * the limit. */
-#define MAX_ABSENCES 4
 struct StorageAbsence {
   time_t start;
   time_t end;      /**< 0 while the server is away */
+  time_t known;    /**< since when this server, up, has known the store
+                    * away: start, or the boot that reopened it from the
+                    * last heartbeat (H1).  The stale-data limit runs from
+                    * here: a store is not forgotten for the time this
+                    * server was down. */
 };
-static struct StorageAbsence *absences[MAX_AD_SERVERS];
+
+/** One store's absences, by its name (H1): a numeric is reused, a name is
+ * the store.  Kept on disk as they change (history_recv_absences_put) with
+ * whether the store is linked and caught up here now, so a restart has
+ * them back (chathistory_boot_absences): the open ones, the closed ones
+ * still young enough to make pages fan out, and, for a store linked when
+ * this server went down, an open one from the last time this server was
+ * up.  A store never recorded brings none. */
+struct StoreAbsences {
+  struct StoreAbsences *next;
+  char name[HOSTLEN + 1];
+  time_t linked;           /**< since when it is linked and caught up here
+                            * (ad_store_back); 0: it is not */
+  unsigned char dirty;     /**< not stored as it is (a write failed) */
+  struct StorageAbsence a[HISTORY_ABSENCES_MAX];
+};
+static struct StoreAbsences *store_absences;
+
+/** The boot read the absences only in part (H1): until a later read is
+ * whole (chathistory_absences_flush), nothing is written over the rows
+ * (absences_save) and the heartbeat is held, so no row not read yet loses
+ * anything; and absences_unread_since (below) takes every store as away. */
+static int absences_unread;
+
+/** Store @a name's entry; a new one when @a create, else NULL for none. */
+static struct StoreAbsences *absences_of(const char *name, int create)
+{
+  struct StoreAbsences *sa;
+
+  for (sa = store_absences; sa; sa = sa->next)
+    if (!ircd_strcmp(sa->name, name))
+      return sa;
+  if (!create)
+    return NULL;
+  sa = (struct StoreAbsences *)MyCalloc(1, sizeof(*sa));
+  ircd_strncpy(sa->name, name, sizeof(sa->name));
+  sa->next = store_absences;
+  store_absences = sa;
+  return sa;
+}
+
+/** Store @a sa as it is now (dirty until it is); an entry with nothing in
+ * it -- no absence, not linked -- goes, from disk and from memory.
+ * @return 1 when it is still dirty (then it is kept); @a sa may be freed
+ * otherwise. */
+static int absences_save(struct StoreAbsences *sa)
+{
+  int64_t iv[3 * HISTORY_ABSENCES_MAX];
+  int i, n = 0;
+
+  /* Not while the boot's read is incomplete: this store's row may be one
+   * not read yet, and writing over it would lose what it holds.  Stored
+   * once the read is whole (chathistory_absences_flush). */
+  if (absences_unread) {
+    sa->dirty = 1;
+    return 1;
+  }
+  for (i = 0; i < HISTORY_ABSENCES_MAX; i++)
+    if (sa->a[i].start) {
+      iv[3 * n] = (int64_t)sa->a[i].start;
+      iv[3 * n + 1] = (int64_t)sa->a[i].end;
+      iv[3 * n + 2] = (int64_t)sa->a[i].known;
+      n++;
+    }
+  sa->dirty = history_recv_absences_put(sa->name, sa->linked, iv, n) != 0;
+  if (n || sa->linked || sa->dirty)
+    return sa->dirty;
+  {
+    struct StoreAbsences **pp;
+
+    for (pp = &store_absences; *pp != sa; pp = &(*pp)->next)
+      ;
+    *pp = sa->next;
+    MyFree(sa);
+  }
+  return 0;
+}
+
+static void chathistory_reread_absence(const char *name, time_t linked,
+                                       const int64_t *iv, int n, time_t alive);
+/** When the boot read the absences only in part (0: it read them all, or
+ * a later read did): a store whose row was not read may be away, so every
+ * store is taken as away (store_away_now) until a read is whole, or until
+ * the stale-data limit would have forgotten it. */
+static time_t absences_unread_since;
+
+int chathistory_absences_flush(void)
+{
+  struct StoreAbsences *sa, *next;
+  int left = 0;
+
+  if (absences_unread) {
+    /* Read again: once whole, every row is in memory, merged with what
+     * changed since the boot, and may be written over. */
+    if (history_recv_absences_each(chathistory_reread_absence) < 0)
+      return 1;   /* still not: the heartbeat stays held */
+    absences_unread = 0;
+    absences_unread_since = 0;
+    log_write(LS_SYSTEM, L_NOTICE, 0,
+              "chathistory: storage peers' absences read in full");
+  }
+  for (sa = store_absences; sa; sa = next) {
+    next = sa->next;
+    if (sa->dirty)
+      left += absences_save(sa);   /* sa is gone once saved empty */
+  }
+  return left;
+}
 
 /** Is @a a (one interval) a store still away after the stale-data limit
  * @a limit?  Then it is dropped (the table's comment): returns 1. */
 static int absence_forget(struct StorageAbsence *a, time_t limit)
 {
-  if (!stale_absence_forgotten(a->start, a->end, CurrentTime, limit))
+  if (!stale_absence_forgotten(a->known > a->start ? a->known : a->start,
+                               a->end, CurrentTime, limit))
     return 0;
-  a->start = a->end = 0;
+  a->start = a->end = a->known = 0;
   return 1;
 }
 
-static void absence_open(int idx)
+/** @a a is full: fold the interval that starts first into the one that
+ * starts next (from the first's start to the later end of the two, open if
+ * either is), which can only make more pages fan out, and free its slot.
+ * By start, not by slot: a boot or a merge fills slots in any order. */
+static void absence_fold_oldest(struct StorageAbsence *a)
 {
-  struct StorageAbsence *a;
-  time_t limit = stale_limit();
-  int i, j;
-  if (idx < 0 || idx >= MAX_AD_SERVERS)
+  int i, f = -1, s = -1;
+
+  for (i = 0; i < HISTORY_ABSENCES_MAX; i++) {
+    if (!a[i].start)
+      continue;
+    if (f < 0 || a[i].start < a[f].start) {
+      s = f;
+      f = i;
+    } else if (s < 0 || a[i].start < a[s].start)
+      s = i;
+  }
+  if (f < 0 || s < 0)
     return;
-  if (!absences[idx])
-    absences[idx] = (struct StorageAbsence *)MyCalloc(MAX_ABSENCES, sizeof(struct StorageAbsence));
-  a = absences[idx];
-  for (i = 0; i < MAX_ABSENCES; i++)
-    (void)absence_forget(&a[i], limit);   /* a forgotten one opens anew */
-  for (i = 0; i < MAX_ABSENCES; i++)
-    if (a[i].start && a[i].end == 0)
-      return;   /* already open */
-  /* Every slot is closed here.  Close the holes an aged-out slot left
-   * (newest first), then, when the table is full, fold the oldest interval
-   * into the next-oldest instead of dropping it. */
-  for (i = j = 0; i < MAX_ABSENCES; i++)
-    if (a[i].start)
-      a[j++] = a[i];
-  for (; j < MAX_ABSENCES; j++)
-    a[j].start = a[j].end = 0;
-  if (a[MAX_ABSENCES - 1].start && a[MAX_ABSENCES - 2].start
-      && a[MAX_ABSENCES - 1].start < a[MAX_ABSENCES - 2].start)
-    a[MAX_ABSENCES - 2].start = a[MAX_ABSENCES - 1].start;
-  /* Shift the oldest out, newest at [0]. */
-  memmove(&a[1], &a[0], sizeof(a[0]) * (MAX_ABSENCES - 1));
-  a[0].start = CurrentTime;
-  a[0].end = 0;
+  a[s].start = a[f].start;
+  if (a[f].end == 0 || a[s].end == 0)
+    a[s].end = 0;
+  else if (a[f].end > a[s].end)
+    a[s].end = a[f].end;
+  if (a[f].known > a[s].known)
+    a[s].known = a[f].known;
+  a[f].start = a[f].end = a[f].known = 0;
 }
 
-static void absence_close(int idx)
+/** Put [@a start, @a end] (end 0: open), known since @a known, in @a a,
+ * folding when it is full.  @return 1 when the table changed. */
+static int absence_add(struct StorageAbsence *a, time_t start, time_t end,
+                       time_t known)
 {
-  struct StorageAbsence *a;
+  int i;
+
+  for (i = 0; i < HISTORY_ABSENCES_MAX; i++)
+    if (a[i].start == start && a[i].end == end)
+      return 0;   /* this one already */
+  for (i = 0; i < HISTORY_ABSENCES_MAX && a[i].start; i++)
+    ;
+  if (i == HISTORY_ABSENCES_MAX) {
+    absence_fold_oldest(a);
+    for (i = 0; a[i].start; i++)
+      ;
+  }
+  a[i].start = start;
+  a[i].end = end;
+  a[i].known = known;
+  return 1;
+}
+
+/** @a a is away from @a since (a SQUIT: now; one read back at boot for a
+ * store linked then: the last time this server was up), known so since
+ * @a known (the stale-data limit runs from there: absence_forget).
+ * @return 1 when the table changed. */
+static int absence_open_at(struct StorageAbsence *a, time_t since, time_t known)
+{
   time_t limit = stale_limit();
   int i;
-  if (idx < 0 || idx >= MAX_AD_SERVERS || !absences[idx])
+
+  for (i = 0; i < HISTORY_ABSENCES_MAX; i++)
+    (void)absence_forget(&a[i], limit);   /* a forgotten one opens anew */
+  for (i = 0; i < HISTORY_ABSENCES_MAX; i++)
+    if (a[i].start && a[i].end == 0)
+      return 0;   /* already open */
+  /* Every slot is closed here; a full table folds its two oldest into one
+   * instead of dropping any (absence_add). */
+  return absence_add(a, since, 0, known);
+}
+
+/** A store that is not a peer of the history federation (U-lined, never
+ * asked) has no absence. */
+static int absence_store(struct Client *server)
+{
+  return server && server != &me && IsServer(server) && !is_ulined_server(server);
+}
+
+/** Store @a server is going away: it is away from now, kept on disk. */
+static void absence_open(struct Client *server)
+{
+  struct StoreAbsences *sa;
+
+  if (!absence_store(server))
     return;
-  a = absences[idx];
-  for (i = 0; i < MAX_ABSENCES; i++)
-    if (!absence_forget(&a[i], limit) && a[i].start && a[i].end == 0)
-      a[i].end = CurrentTime;
+  sa = absences_of(cli_name(server), 1);
+  if (absence_open_at(sa->a, CurrentTime, CurrentTime) || sa->linked) {
+    sa->linked = 0;
+    absences_save(sa);
+  }
+}
+
+/** Store @a server is back and caught up: its open absence closes, and it
+ * is linked, kept on disk when that changed anything (every CH A S from a
+ * linked store comes here).  One U-lined while it was away is no store:
+ * its record goes. */
+static void absence_close(struct Client *server)
+{
+  struct StoreAbsences *sa;
+  time_t limit = stale_limit();
+  int i, changed;
+
+  if (!server || server == &me || !IsServer(server))
+    return;
+  if (!absence_store(server)) {
+    if ((sa = absences_of(cli_name(server), 0))) {
+      memset(sa->a, 0, sizeof(sa->a));
+      sa->linked = 0;
+      absences_save(sa);
+    }
+    return;
+  }
+  sa = absences_of(cli_name(server), 1);
+  changed = !sa->linked || sa->dirty;
+  for (i = 0; i < HISTORY_ABSENCES_MAX; i++) {
+    if (absence_forget(&sa->a[i], limit))
+      changed = 1;
+    else if (sa->a[i].start && sa->a[i].end == 0) {
+      /* The clock went back since it opened: it ends no sooner than it
+       * started. */
+      sa->a[i].end = CurrentTime > sa->a[i].start ? CurrentTime : sa->a[i].start;
+      changed = 1;
+    }
+  }
+  if (!sa->linked)
+    sa->linked = CurrentTime;
+  if (changed)
+    absences_save(sa);
+}
+
+/** Store @a name's record as the last run left it (@a linked: since when
+ * it was linked, 0: it was not; @a n intervals in @a iv, start, end and
+ * known in turn), @a alive the last time that run was up (unix seconds; 0:
+ * unknown, or not read), into the table: at boot (@a booted 0), or on a
+ * read again after a boot that read only in part (@a booted: that boot's
+ * time; the entry may have changed since, and keeps what it has).  A
+ * store linked then is away from the later of @a alive and @a linked --
+ * the run went down after both, and a crash before its first heartbeat
+ * leaves only the link time -- known so since the boot; one back since
+ * the boot was away until it came back.  A time past now (the clock went
+ * back) is taken as now for a start, and kept for an end: an absence
+ * reaches back further and ends no sooner, never less. */
+static void absence_read(const char *name, time_t linked, const int64_t *iv,
+                         int n, time_t alive, time_t booted)
+{
+  struct StoreAbsences *sa;
+  time_t boot = booted ? booted : CurrentTime;
+  int i, j;
+
+  if (!name || !name[0])
+    return;
+  sa = absences_of(name, 1);
+  for (i = 0; i < n && i < HISTORY_ABSENCES_MAX; i++) {
+    time_t st = (time_t)iv[3 * i], en = (time_t)iv[3 * i + 1];
+    time_t kn = (time_t)iv[3 * i + 2];
+
+    if (st <= 0)
+      continue;
+    if (st > CurrentTime)
+      st = CurrentTime;
+    for (j = 0; j < HISTORY_ABSENCES_MAX; j++)
+      if (sa->a[j].start == st)
+        break;   /* read already, and maybe closed since: as it is */
+    if (j == HISTORY_ABSENCES_MAX)
+      (void)absence_add(sa->a, st, en, kn > st ? (kn < CurrentTime ? kn : CurrentTime) : st);
+  }
+  if (linked) {
+    time_t since = alive > linked ? alive : linked;
+
+    if (since > boot)
+      since = boot;
+    if (booted && sa->linked) {
+      for (j = 0; j < HISTORY_ABSENCES_MAX; j++)
+        if (sa->a[j].start == since)
+          break;
+      if (j == HISTORY_ABSENCES_MAX)   /* back since the boot */
+        (void)absence_add(sa->a, since, sa->linked > since ? sa->linked : since, boot);
+    } else
+      (void)absence_open_at(sa->a, since, boot);
+  }
+  if (booted)
+    sa->dirty = 1;   /* stored by the flush that read it */
+  else {
+    sa->linked = 0;
+    absences_save(sa);
+  }
+}
+
+static void chathistory_boot_absence(const char *name, time_t linked,
+                                     const int64_t *iv, int n, time_t alive)
+{
+  absence_read(name, linked, iv, n, alive, 0);
+}
+
+static void chathistory_reread_absence(const char *name, time_t linked,
+                                       const int64_t *iv, int n, time_t alive)
+{
+  absence_read(name, linked, iv, n, alive, absences_unread_since);
+}
+
+void chathistory_boot_absences(void)
+{
+  if (history_recv_absences_each(chathistory_boot_absence) < 0) {
+    absences_unread = 1;
+    absences_unread_since = CurrentTime;
+  }
 }
 
 /** Does [lo, hi] (unix seconds; 0 = unbounded on that side) overlap any
@@ -1594,11 +1868,14 @@ static void absence_close(int idx)
  * (history_live_floor_ms(), never the high-water mark: see the table's
  * comment) is dropped as it is met: no row of its time is left to ask
  * about here.  So is an open one older than the stale-data limit
- * (absence_forget): that server is forgotten. */
+ * (absence_forget): that server is forgotten.  A store whose entry
+ * changed so is stored again. */
 static int absence_overlap(time_t lo, time_t hi, int *open_hit)
 {
-  int idx, i, any = 0;
+  struct StoreAbsences *sa, *next;
+  int i, any = 0;
   uint64_t floor_ms = history_live_floor_ms();
+  uint64_t trimmed_ms = history_trimmed_floor_ms();
   time_t horizon = (time_t)(floor_ms / 1000ULL);
   time_t limit = stale_limit();
 
@@ -1607,19 +1884,30 @@ static int absence_overlap(time_t lo, time_t hi, int *open_hit)
   if (hi == 0)
     hi = CurrentTime;
   *open_hit = 0;
-  for (idx = 0; idx < MAX_AD_SERVERS; idx++) {
-    struct StorageAbsence *a = absences[idx];
-    if (!a)
-      continue;
-    for (i = 0; i < MAX_ABSENCES; i++) {
-      if (!a[i].start || absence_forget(&a[i], limit))
+  for (sa = store_absences; sa; sa = next) {
+    struct StorageAbsence *a = sa->a;
+    int changed = 0;
+
+    next = sa->next;
+    for (i = 0; i < HISTORY_ABSENCES_MAX; i++) {
+      if (!a[i].start)
         continue;
+      if (absence_forget(&a[i], limit)) {
+        changed = 1;
+        continue;
+      }
       /* Its end is a whole second, inclusive (as the overlap test below
-       * reads it): it ages out only once that second's last ms is at or
-       * below the floor. */
+       * reads it): once that second's last ms is at or below the floor no
+       * row of it is read here.  It goes for good only once the trim has
+       * deleted under it (history_trimmed_floor_ms): a retention lowered
+       * and raised again before the trim ran leaves its rows readable,
+       * and the record of the gap must be there then. */
       if (a[i].end && floor_ms
           && (uint64_t)a[i].end * 1000ULL + 999ULL <= floor_ms) {
-        a[i].start = a[i].end = 0;   /* aged out */
+        if ((uint64_t)a[i].end * 1000ULL + 999ULL <= trimmed_ms) {
+          a[i].start = a[i].end = 0;   /* aged out */
+          changed = 1;
+        }
         continue;
       }
       if (a[i].start <= hi && (a[i].end == 0 || a[i].end >= lo)) {
@@ -1628,6 +1916,8 @@ static int absence_overlap(time_t lo, time_t hi, int *open_hit)
           *open_hit = 1;
       }
     }
+    if (changed)
+      absences_save(sa);
   }
   return any;
 }
@@ -1645,6 +1935,10 @@ static int store_away_now(void)
 {
   int open_hit = 0;
 
+  if (absences_unread_since
+      && !stale_absence_forgotten(absences_unread_since, 0, CurrentTime,
+                                  stale_limit()))
+    return 1;
   if (absence_overlap(0, 0, &open_hit) && open_hit)
     return 1;
   return history_recv_peer_missing();
@@ -4455,7 +4749,7 @@ void clear_server_ad(struct Client *server)
     return;
   if (server_ads[idx] && server_ads[idx]->has_advertisement
       && server_ads[idx]->is_storage_server)
-    absence_open(idx);   /* a known store is going away: remember it */
+    absence_open(server);   /* a known store is going away: remember it */
   rdx_retry_cancel(idx);   /* its catch-up waits for its next advertisement */
   if (server_ads[idx]) {
     /* Free channel array if present */
@@ -4555,9 +4849,11 @@ static int storage_peers_linked(void)
   return n;
 }
 
-static void ad_store_back(int idx)
+static void ad_store_back(struct Client *server)
 {
-  absence_close(idx);   /* back: close its absence */
+  int idx = server_ad_index(server);
+
+  absence_close(server);   /* back: close its absence */
   rdx_retry_reset(idx);   /* the kick below is the attempt (I-3) */
   redact_catchup_kick((unsigned int)idx);   /* what did we miss while it was away? */
   /* The first one after boot: this server receives the network's traffic
@@ -4596,7 +4892,7 @@ void chathistory_server_eob(struct Client *server)
     ad->eob_pending = 0;
     Debug((DEBUG_DEBUG, "CH A S: %s's burst ended (EB of %s): absence closed, REDACT catch-up kicked",
            cli_name(owner), cli_name(server)));
-    ad_store_back(si);
+    ad_store_back(owner);
   }
 }
 
@@ -9603,7 +9899,7 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
         ad->eob_pending = 1;   /* chathistory_server_eob closes and kicks */
       else {
         ad->eob_pending = 0;
-        ad_store_back(server_ad_index(sptr));
+        ad_store_back(sptr);
       }
 
       Debug((DEBUG_DEBUG, "CH A S: Server %s advertises storage with %d day retention",
