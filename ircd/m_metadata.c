@@ -910,6 +910,15 @@ static int metadata_check_received(struct Client *target_client,
     if (!metadata_get_client(target_client, key)
         && metadata_count_client(target_client) >= ceiling)
       return METADATA_CEILING_KEYS;
+  } else if (account_name && !metadata_lmdb_is_available()) {
+    /* No store (M8 fix round): the account's keys are what memory holds
+     * of it here, and so is the ceiling's count; a key held already is an
+     * update. */
+    int held;
+
+    if (metadata_account_memory_keys(account_name, key, &held) >= ceiling
+        && !held)
+      return METADATA_CEILING_KEYS;
   } else if (account_name) {
     char scratch[METADATA_VALUE_LEN];
 
@@ -3032,6 +3041,95 @@ static int ms_metadata_pull_end(struct Client *cptr, struct Client *sptr,
   return 0;
 }
 
+/* With no store, the stamp of the last row taken or written of each
+ * account key (metadata_memory_stamp_take): per account (folded, a chained
+ * hash), its keys in a list.  Bounded two ways, and neither lets one
+ * account push out another's entries: an account keeps at most
+ * MD_MEM_STAMPS_PER_ACCOUNT keys, a new one past them taking the place of
+ * its own oldest-stamped; past MD_MEM_STAMPS_MAX keys in all, a key not
+ * held is taken without being kept, and is not judged (logged once). */
+#define MD_MEM_STAMPS_BUCKETS     1024
+#define MD_MEM_STAMPS_MAX         65536
+#define MD_MEM_STAMPS_PER_ACCOUNT 128
+struct md_mem_key {
+  struct md_mem_key *next;
+  struct md_stamp st;
+  char key[METADATA_KEY_LEN];    /* case-sensitive */
+};
+struct md_mem_acct {
+  struct md_mem_acct *next;
+  struct md_mem_key *keys;
+  unsigned int n;
+  char name[ACCOUNTLEN + 1];     /* folded */
+};
+static struct md_mem_acct *md_mem_stamps[MD_MEM_STAMPS_BUCKETS];
+static unsigned int md_mem_stamps_n;   /* keys, all accounts */
+
+int metadata_memory_stamp_take(const char *account, const char *key,
+                               const struct md_stamp *st)
+{
+  struct md_mem_acct *a;
+  struct md_mem_key *k, *old;
+  char name[ACCOUNTLEN + 1];
+  size_t al, i;
+  unsigned int h = 2166136261u;
+
+  if (!account || !key || !st)
+    return 1;
+  al = strlen(account);
+  if (al > ACCOUNTLEN || strlen(key) >= METADATA_KEY_LEN)
+    return 1;
+  for (i = 0; i < al; i++) {
+    name[i] = ToLower(account[i]);   /* as ircd_strcmp compares accounts */
+    h = (h ^ (unsigned char)name[i]) * 16777619u;
+  }
+  name[al] = '\0';
+  h %= MD_MEM_STAMPS_BUCKETS;
+  for (a = md_mem_stamps[h]; a; a = a->next)
+    if (!strcmp(a->name, name))
+      break;
+  if (a)
+    for (k = a->keys; k; k = k->next)
+      if (!strcmp(k->key, key)) {
+        if (md_stamp_cmp(st, &k->st) <= 0)
+          return 0;
+        k->st = *st;
+        return 1;
+      }
+  if (a && a->n >= MD_MEM_STAMPS_PER_ACCOUNT) {
+    /* Its own oldest goes: one account's writes never cost another's. */
+    for (old = k = a->keys; k; k = k->next)
+      if (md_stamp_cmp(&k->st, &old->st) < 0)
+        old = k;
+    ircd_strncpy(old->key, key, sizeof(old->key));
+    old->st = *st;
+    return 1;
+  }
+  if (md_mem_stamps_n >= MD_MEM_STAMPS_MAX) {
+    static int told;
+
+    if (!told++)
+      log_write(LS_SYSTEM, L_WARNING, 0,
+                "metadata: no store, and the stamp table is full (%d keys): "
+                "a key not in it is no longer judged", MD_MEM_STAMPS_MAX);
+    return 1;
+  }
+  if (!a) {
+    a = (struct md_mem_acct *)MyCalloc(1, sizeof(*a));
+    memcpy(a->name, name, al + 1);
+    a->next = md_mem_stamps[h];
+    md_mem_stamps[h] = a;
+  }
+  k = (struct md_mem_key *)MyCalloc(1, sizeof(*k));
+  ircd_strncpy(k->key, key, sizeof(k->key));
+  k->st = *st;
+  k->next = a->keys;
+  a->keys = k;
+  a->n++;
+  md_mem_stamps_n++;
+  return 1;
+}
+
 /** MD =account: the W4 stamped account-metadata row (classify,
  * md_wire_key_valid, md_stamp_parse, the forward-clock-skew refusal,
  * chunk reassembly on the LINK's state, the limits rule every other
@@ -3213,7 +3311,30 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
       vis = md_notify_vis(&old, &in, vis);
   }
 
-  merge_rc = metadata_account_merge(account_name, wire_key, &in);
+  /* No store here (M8): the servers behind this one still need the row,
+   * so it is taken -- applied to memory and relayed unchanged, as the
+   * unstamped form does: a hub whose store did not open must not cut
+   * account metadata off for everything behind it.  It is judged against
+   * the stamp of the last row of the key taken or written here
+   * (metadata_memory_stamp_take): one no later is dropped, as a merge
+   * drops it -- a side relinking after missing a later write sends its
+   * older row, and taking that would undo the write here, and with a
+   * mode key flip the user's live mode network-wide.  The receive
+   * ceiling counts memory (metadata_check_received).  A delete is told
+   * as the entry it removes was visible, and to nobody when this server
+   * held none (metadata_account_live_vis reads memory without a store). */
+  if (!metadata_lmdb_is_available()) {
+    if (!metadata_memory_stamp_take(account_name, wire_key, &in.st))
+      return 0;   /* no later than what is held here: kept, no relay */
+    merge_rc = 1;
+    if (tombstone && !metadata_account_live_vis(account_name, wire_key, &vis))
+      merge_rc = 2;
+    /* Its stamp is seen, as a merge sees it (M8 fix round): a write made
+     * here after this row, by a client that saw it, must not get an
+     * earlier stamp from a clock behind the writer's. */
+    metadata_stamp_seen(&in.st);
+  } else
+    merge_rc = metadata_account_merge(account_name, wire_key, &in);
   if (merge_rc != 1 && merge_rc != 2)
     return 0;   /* kept the local version (0), or a store error (-1): no relay */
 
