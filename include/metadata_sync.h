@@ -203,21 +203,39 @@ extern int metadata_client_write(struct Client *src, struct Client *target,
                                  const char *key, const char *value, int vis);
 
 /** Answer a hop-local "MD ?" pull request from @a link: for each of the
- * @a n account names in @a accounts, send every stored version (live row
- * or tombstone, up to 128) via metadata_emit_versioned(&me, link, NULL,
- * ...); when @a scope is 'A', also send up to 256 of that account's
- * newest-by-timestamp read markers as "MR account target ts" (the
- * channel's canonical spelling when the target names a live channel).
- * Finishes with "MD . seq" regardless of scope or whether anything else
- * was sent. A no-op when @a link is not IRCv3-aware.
+ * @a n account names in @a accounts, send the newest stored versions
+ * (live row or tombstone, up to 128) via metadata_emit_versioned(&me,
+ * link, NULL, ...); when @a scope is 'A', also send up to 256 of that
+ * account's newest-by-timestamp read markers as "MR account target ts"
+ * (the channel's canonical spelling when the target names a live
+ * channel).  Finishes with "MD . seq", followed (M1) by the accounts
+ * whose rows were cut, comma-separated, when any was.
+ *
+ * With @a resume (one account; M1), the request picks up a cut answer:
+ * rows only, in store-key order after the folded key @a resume ("" from
+ * the first), up to 128; when more remain the end line is
+ * "MD . seq <acct> +<last key sent or passed>", for the next ask.
+ * A no-op when @a link is not IRCv3-aware.
  * @param[in] link The server that asked (every line goes only to it).
  * @param[in] seq The request's sequence number, echoed back in "MD .".
  * @param[in] scope 'A' (rows + markers) or 'R' (rows only).
  * @param[in] accounts Account names to answer for.
  * @param[in] n Number of entries in @a accounts.
+ * @param[in] resume NULL, or the key to resume after (n is then 1).
  */
 extern void mdsync_answer_pull(struct Client *link, unsigned long seq,
-                               char scope, char *accounts[], int n);
+                               char scope, char *accounts[], int n,
+                               const char *resume);
+
+/** "MD . <seq> <acct>[,<acct>...] [+<key>]" from @a link (M1): its answer
+ * was cut for these accounts.  Ask @a link for the rest of each, rows
+ * only: "MD ? 0 R <acct> +<key>", from @a resume when given (one
+ * account: a resumed answer cut again), else from the first key.  Only
+ * a peer that sends a cut mark is re-asked, so an answerer without this
+ * never sees the resumed form.  Malformed input is ignored.
+ */
+extern void mdsync_on_pull_cut(struct Client *link, char *accounts,
+                               const char *resume);
 
 /** Notice an MD write that exceeded this server's METADATA limits for a
  * peer's row (m_metadata.c metadata_check_received(): a UTF-8 value that
