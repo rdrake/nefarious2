@@ -1121,6 +1121,36 @@ static void an_around_page_limit_past_the_bound_is_cut(void **state)
   assert_lines(1, "E CD7 0 T");
 }
 
+
+/** H8: one REDACT catch-up per store at a time, but a store that left is
+ * not the one out: the catch-up still out to it was marked as it left, so
+ * its return (a quick relink under the same numeric) starts its own. */
+static void a_store_that_left_is_not_the_catch_up_out(void **state)
+{
+  static struct FedRequest req;
+  static struct RdxCatchup rc;
+
+  (void)state;
+  memset(&req, 0, sizeof req);
+  memset(&rc, 0, sizeof rc);
+  ircd_strncpy(rc.store_yxx, "AF", sizeof rc.store_yxx);
+  req.completion_cb = complete_redact_catchup;
+  req.cb_data = &rc;
+  fed_requests[0] = &req;
+
+  assert_ptr_equal(rdx_catchup_out("AF"), &rc);   /* a second ad: no second */
+  assert_null(rdx_catchup_out("AG"));
+
+  rdx_catchup_store_left("AG");      /* another store left */
+  assert_ptr_equal(rdx_catchup_out("AF"), &rc);
+
+  rdx_catchup_store_left("AF");
+  assert_true(rc.left);
+  assert_null(rdx_catchup_out("AF"));             /* its return starts one */
+
+  fed_requests[0] = NULL;
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -1152,6 +1182,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_negative_page_limit_sends_no_row, setup, teardown),
     cmocka_unit_test_setup_teardown(an_after_page_of_limit_0_sends_no_row, setup, teardown),
     cmocka_unit_test_setup_teardown(an_around_page_limit_past_the_bound_is_cut, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_store_that_left_is_not_the_catch_up_out, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
