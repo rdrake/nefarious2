@@ -541,6 +541,11 @@ void htrim_pass_start(const struct htrim_params *p);
  * cutoff may remain (STATS "Backlog: age-out yes"). */
 int htrim_ageout_pending(void);
 
+/** @return how many age-out passes have finished in this run: one that
+ * changes across a slice finished there (every row below the cutoff it
+ * walked to is gone). */
+unsigned long htrim_ageout_finished(void);
+
 /** What the last failed htrim_run_slice ran into ("" before any). */
 const char *htrim_last_error(void);
 

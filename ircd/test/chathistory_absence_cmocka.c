@@ -53,10 +53,56 @@ static int stale_after;           /**< STALE_AFTER */
 static int peer_missing;          /**< history_recv_peer_missing() */
 static int received;              /**< history_recv_covers() */
 static uint64_t live_floor_ms;    /**< history_live_floor_ms() */
+static uint64_t trimmed_ms;       /**< history_trimmed_floor_ms() */
 
 time_t stale_limit(void) { return stale_limit_clamp(stale_after); }
+
+/* The disk (history_recv_absences_put): each store's last row. */
+#define ROWS 4
+static struct {
+  char name[HOSTLEN + 1];
+  int present, n;
+  time_t linked;
+  int64_t iv[2 * HISTORY_ABSENCES_MAX];
+} rows[ROWS];
+static int put_fails;             /**< the next put_count fail */
+static int put_count;                  /**< put_count that stored */
+
+int history_recv_absences_put(const char *name, time_t linked, const int64_t *iv, int n)
+{
+  int i;
+
+  if (put_fails)
+    return -1;
+  for (i = 0; i < ROWS; i++)
+    if (!rows[i].name[0] || !strcasecmp(rows[i].name, name))
+      break;
+  assert_true(i < ROWS);
+  snprintf(rows[i].name, sizeof rows[i].name, "%s", name);
+  rows[i].present = linked || n;
+  rows[i].linked = linked;
+  rows[i].n = n;
+  memcpy(rows[i].iv, iv, sizeof(int64_t) * 2 * (size_t)n);
+  put_count++;
+  return 0;
+}
+
+static int each_partial;          /**< history_recv_absences_each() fails */
+
+int history_recv_absences_each(void (*cb)(const char *, time_t, const int64_t *, int, time_t))
+{
+  (void)cb;
+  return each_partial ? -1 : 0;
+}
+
+struct ConfItem *find_conf_byhost(struct SLink *lp, const char *host, int statmask)
+{
+  (void)lp; (void)statmask;
+  return !strcmp(host, "services.test") ? (struct ConfItem *)&me : NULL;
+}
 int history_recv_peer_missing(void) { return peer_missing; }
 uint64_t history_live_floor_ms(void) { return live_floor_ms; }
+uint64_t history_trimmed_floor_ms(void) { return trimmed_ms; }
 uint64_t history_recv_now_ms(void) { return (uint64_t)CurrentTime * 1000ULL; }
 int history_recv_covers(const char *chname, uint64_t lo_ms, uint64_t hi_ms)
 {
@@ -77,7 +123,52 @@ void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
 /* Helpers                                                             */
 /* ------------------------------------------------------------------ */
 
-#define SERVER 5                  /**< the absent store's table index */
+static void free_absences(void)
+{
+  while (store_absences) {
+    struct StoreAbsences *sa = store_absences;
+
+    store_absences = sa->next;
+    MyFree(sa);
+  }
+}
+
+/** Stores: c and d, and services (U-lined). */
+static struct Client srv_c, srv_d, srv_u;
+static struct Server serv_c, serv_d, serv_u;
+static struct Connection conn;   /* their link: confs are looked up there */
+
+static void fake_server(struct Client *c, struct Server *sv, const char *name)
+{
+  memset(c, 0, sizeof *c);
+  memset(sv, 0, sizeof *sv);
+  cli_status(c) = STAT_SERVER;
+  cli_serv(c) = sv;
+  cli_connect(c) = &conn;
+  snprintf(cli_name(c), sizeof cli_name(c), "%s", name);
+}
+
+/** A restart: the table is gone, and the boot reads back what is on the
+ * disk, @a alive being the last time the run before was up. */
+static void restart(time_t alive)
+{
+  int i;
+
+  free_absences();
+  for (i = 0; i < ROWS; i++)
+    if (rows[i].present)
+      chathistory_boot_absence(rows[i].name, rows[i].linked, rows[i].iv,
+                               rows[i].n, alive);
+}
+
+static int row_of(const char *name)
+{
+  int i;
+  for (i = 0; i < ROWS; i++)
+    if (!strcasecmp(rows[i].name, name))
+      return i;
+  return -1;
+}
 
 /** Is a channel page over [lo, hi] (0: open) partial? */
 static int page_partial(time_t lo, time_t hi)
@@ -102,20 +193,22 @@ static int setup(void **state)
   peer_missing = 0;
   received = 1;
   live_floor_ms = 0;
-  memset(absences, 0, sizeof(absences));
+  trimmed_ms = 0;
+  put_fails = 0;
+  put_count = 0;
+  each_partial = 0;
+  absences_unread_since = 0;
+  memset(rows, 0, sizeof rows);
+  fake_server(&srv_c, &serv_c, "c.test");
+  fake_server(&srv_d, &serv_d, "d.test");
+  fake_server(&srv_u, &serv_u, "services.test");
   return 0;
 }
 
 static int teardown(void **state)
 {
-  int i;
-
   (void)state;
-  for (i = 0; i < MAX_AD_SERVERS; i++)
-    if (absences[i]) {
-      MyFree(absences[i]);
-      absences[i] = NULL;
-    }
+  free_absences();
   return 0;
 }
 
@@ -129,7 +222,7 @@ static void an_open_absence_within_the_limit_stays(void **state)
 {
   int open_hit;
 
-  absence_open(SERVER);
+  absence_open(&srv_c);
   CurrentTime = T0 + 60;
   assert_true(store_away_now());
   assert_true(page_partial(0, 0));
@@ -148,7 +241,7 @@ static void an_open_absence_past_the_limit_is_forgotten(void **state)
 {
   int open_hit;
 
-  absence_open(SERVER);
+  absence_open(&srv_c);
   CurrentTime = T0 + 14 * DAY + 1;
   assert_false(store_away_now());
   assert_false(page_partial(0, 0));
@@ -162,7 +255,7 @@ static void an_open_absence_past_the_limit_is_forgotten(void **state)
 static void the_smallest_limit_is_a_minute(void **state)
 {
   stale_after = 1;                 /* read as 60 */
-  absence_open(SERVER);
+  absence_open(&srv_c);
   CurrentTime = T0 + 60;
   assert_true(store_away_now());
   CurrentTime = T0 + 61;
@@ -176,7 +269,7 @@ static void the_smallest_limit_is_a_minute(void **state)
 static void an_unreceived_span_follows_the_absence(void **state)
 {
   received = 0;
-  absence_open(SERVER);
+  absence_open(&srv_c);
   CurrentTime = T0 + DAY;
   assert_true(page_partial(T0 + 10, T0 + 20));
   CurrentTime = T0 + 15 * DAY;
@@ -192,9 +285,9 @@ static void a_store_back_past_the_limit_has_no_absence(void **state)
 {
   int open_hit;
 
-  absence_open(SERVER);
+  absence_open(&srv_c);
   CurrentTime = T0 + 20 * DAY;
-  absence_close(SERVER);           /* back; no page asked since it left */
+  absence_close(&srv_c);           /* back; no page asked since it left */
   assert_false(overlaps(T0, T0 + 20 * DAY, &open_hit));
   assert_false(store_away_now());
 }
@@ -205,16 +298,24 @@ static void a_closed_absence_keeps_its_own_rule(void **state)
 {
   int open_hit;
 
-  absence_open(SERVER);
+  absence_open(&srv_c);
   CurrentTime = T0 + 10 * DAY;
-  absence_close(SERVER);
+  absence_close(&srv_c);
   CurrentTime = T0 + 100 * DAY;
   assert_true(overlaps(T0 + DAY, T0 + 2 * DAY, &open_hit));
   assert_false(open_hit);
   assert_false(store_away_now());
-  /* The floor passes its end: it ages out as before. */
+  /* The floor passes its end: no page meets it, but it is kept until the
+   * trim has deleted under it -- a retention raised again before then
+   * leaves its rows readable, and the gap with them. */
   live_floor_ms = (uint64_t)(T0 + 10 * DAY + 1) * 1000ULL;
   assert_false(overlaps(T0 + DAY, T0 + 2 * DAY, &open_hit));
+  assert_int_equal(rows[row_of("c.test")].n, 1);
+  live_floor_ms = 0;
+  assert_true(overlaps(T0 + DAY, T0 + 2 * DAY, &open_hit));
+  live_floor_ms = trimmed_ms = (uint64_t)(T0 + 10 * DAY + 1) * 1000ULL;
+  assert_false(overlaps(T0 + DAY, T0 + 2 * DAY, &open_hit));
+  assert_int_equal(rows[row_of("c.test")].n, 0);   /* gone for good */
 }
 
 /** Leaving again after it was forgotten opens a new absence from then. */
@@ -222,9 +323,9 @@ static void a_new_absence_after_a_forgotten_one_starts_now(void **state)
 {
   int open_hit;
 
-  absence_open(SERVER);
+  absence_open(&srv_c);
   CurrentTime = T0 + 20 * DAY;
-  absence_open(SERVER);            /* left again (its last EB never came) */
+  absence_open(&srv_c);            /* left again (its last EB never came) */
   CurrentTime = T0 + 20 * DAY + 60;
   assert_true(store_away_now());
   assert_false(overlaps(T0 + DAY, T0 + 2 * DAY, &open_hit));
@@ -238,13 +339,13 @@ static void only_the_forgotten_absence_goes(void **state)
 {
   int open_hit;
 
-  absence_open(SERVER);
+  absence_open(&srv_c);
   CurrentTime = T0 + DAY;
-  absence_close(SERVER);
+  absence_close(&srv_c);
   CurrentTime = T0 + 2 * DAY;
-  absence_open(SERVER);
+  absence_open(&srv_c);
   CurrentTime = T0 + 10 * DAY;
-  absence_open(SERVER + 1);
+  absence_open(&srv_d);
   CurrentTime = T0 + 17 * DAY;     /* SERVER's open one: 15 days */
   assert_true(store_away_now());   /* SERVER + 1: 7 days */
   assert_true(overlaps(T0 + 100, T0 + 200, &open_hit));   /* the closed one */
@@ -252,6 +353,253 @@ static void only_the_forgotten_absence_goes(void **state)
   assert_true(overlaps(T0 + 3 * DAY, T0 + 4 * DAY, &open_hit) == 0);
   CurrentTime = T0 + 25 * DAY;
   assert_false(store_away_now());
+}
+
+/* ---- absences across a restart (H1) ---- */
+
+/** A store away when this server restarts is away after it, until it is
+ * back; the split, closed, still makes the pages over it fan out after a
+ * second restart -- the record keeps the interval, not one time. */
+static void a_split_outlives_two_restarts(void **state)
+{
+  int open_hit;
+
+  absence_open(&srv_c);                           /* c leaves at T0 */
+  CurrentTime = T0 + 600;
+  restart(T0 + 590);
+  assert_true(store_away_now());
+  assert_true(overlaps(T0 + 100, T0 + 200, &open_hit));
+  assert_true(open_hit);
+  CurrentTime = T0 + 3600;
+  absence_close(&srv_c);                          /* back */
+  assert_false(store_away_now());
+  CurrentTime = T0 + 7200;
+  restart(T0 + 7190);                             /* c linked then */
+  assert_true(overlaps(T0 + 100, T0 + 200, &open_hit));   /* the old split */
+  assert_false(open_hit);
+  assert_true(overlaps(T0 + 7195, T0 + 7199, &open_hit)); /* since the last run */
+  assert_true(open_hit);
+  absence_close(&srv_c);
+  assert_false(store_away_now());
+  assert_true(overlaps(T0 + 100, T0 + 200, &open_hit));
+  assert_false(overlaps(T0 + 3700, T0 + 7100, &open_hit));
+}
+
+/** A store linked when this server went down is away from the last time it
+ * was up; one never recorded brings none; another store's return closes
+ * nothing of it. */
+static void a_store_linked_at_the_restart_is_away_from_then(void **state)
+{
+  int open_hit;
+
+  absence_close(&srv_c);                          /* c linked: recorded */
+  CurrentTime = T0 + 600;
+  restart(T0 + 300);
+  assert_true(store_away_now());
+  assert_false(overlaps(T0 + 100, T0 + 299, &open_hit));
+  assert_true(overlaps(T0 + 300, T0 + 310, &open_hit));
+  absence_close(&srv_d);                          /* d, unknown, back */
+  assert_true(store_away_now());                  /* c still away */
+  absence_close(&srv_c);
+  assert_false(store_away_now());
+}
+
+/** A time past now on the disk (the clock went back) is taken as now. */
+static void a_time_from_the_future_is_now(void **state)
+{
+  int open_hit;
+
+  CurrentTime = T0 + 1000;
+  absence_open(&srv_c);
+  CurrentTime = T0;
+  restart(T0 + 2000);
+  assert_true(overlaps(T0 - 10, T0, &open_hit));
+  assert_true(open_hit);
+}
+
+/** A store forgotten past the stale-data limit goes from the disk too: it
+ * does not come back at the next restart. */
+static void a_forgotten_store_goes_from_the_disk(void **state)
+{
+  absence_open(&srv_c);
+  assert_true(rows[row_of("c.test")].present);
+  CurrentTime = T0 + 15 * DAY;
+  assert_false(store_away_now());
+  assert_false(rows[row_of("c.test")].present);
+  stale_after = 30 * DAY;                         /* raised: nothing to restore */
+  restart(T0 + 15 * DAY - 10);
+  assert_false(store_away_now());
+}
+
+/** A write that failed is tried again each minute. */
+static void a_failed_write_is_tried_again(void **state)
+{
+  put_fails = 1;
+  absence_open(&srv_c);
+  assert_int_equal(row_of("c.test"), -1);
+  chathistory_absences_flush();
+  assert_int_equal(row_of("c.test"), -1);
+  put_fails = 0;
+  chathistory_absences_flush();
+  assert_true(rows[row_of("c.test")].present);
+  assert_int_equal(rows[row_of("c.test")].n, 1);
+  put_count = 0;
+  chathistory_absences_flush();                   /* nothing left to write */
+  assert_int_equal(put_count, 0);
+}
+
+/** A U-lined server is no store of the federation: no absence. */
+static void a_ulined_server_has_no_absence(void **state)
+{
+  absence_open(&srv_u);
+  assert_false(store_away_now());
+  assert_int_equal(row_of("services.test"), -1);
+}
+
+/** A closed split from the future (the clock went back) keeps its end:
+ * its start is now, and a page over the rest of it still fans out. */
+static void a_closed_split_from_the_future_keeps_its_end(void **state)
+{
+  int open_hit;
+
+  CurrentTime = T0 + 1000;
+  absence_open(&srv_c);
+  CurrentTime = T0 + 1100;
+  absence_close(&srv_c);
+  CurrentTime = T0;
+  restart(T0 + 1200);
+  absence_close(&srv_c);                          /* c linked at the restart: back */
+  assert_true(overlaps(T0 + 1050, T0 + 1060, &open_hit));
+  assert_false(open_hit);
+}
+
+/** A linked store's every CH A S closes nothing: nothing is written. */
+static void a_store_still_linked_writes_nothing(void **state)
+{
+  absence_close(&srv_c);
+  assert_int_equal(put_count, 1);
+  absence_close(&srv_c);
+  absence_close(&srv_c);
+  assert_int_equal(put_count, 1);
+}
+
+/** A store away at the restart that comes back U-lined is no store: its
+ * record goes, and it is not away. */
+static void a_store_back_ulined_is_forgotten(void **state)
+{
+  snprintf(rows[0].name, sizeof rows[0].name, "services.test");
+  rows[0].present = rows[0].linked = 1;
+  CurrentTime = T0 + 600;
+  restart(T0 + 300);
+  assert_true(store_away_now());
+  absence_close(&srv_u);
+  assert_false(store_away_now());
+  assert_false(rows[row_of("services.test")].present);
+  assert_null(absences_of("services.test", 0));
+}
+
+/** An emptied record whose write failed is kept dirty; the flush that
+ * finally writes it frees it, and counts nothing for it after. */
+static void a_flushed_empty_record_goes(void **state)
+{
+  snprintf(rows[0].name, sizeof rows[0].name, "services.test");
+  rows[0].present = rows[0].linked = 1;
+  CurrentTime = T0 + 600;
+  restart(T0 + 300);
+  put_fails = 1;
+  absence_close(&srv_u);                          /* emptied, not written */
+  assert_non_null(absences_of("services.test", 0));
+  put_fails = 0;
+  assert_int_equal(chathistory_absences_flush(), 0);
+  assert_null(absences_of("services.test", 0));
+  assert_false(rows[row_of("services.test")].present);
+}
+
+/** A store linked when this server crashed before its first heartbeat
+ * (none on the disk, or one older than the link) is away from when it
+ * linked, not from the restart. */
+static void a_crash_before_the_heartbeat_opens_at_the_link(void **state)
+{
+  int open_hit;
+
+  CurrentTime = T0 + 100;
+  absence_close(&srv_c);                          /* c links at T0 + 100 */
+  assert_int_equal(rows[row_of("c.test")].linked, T0 + 100);
+  CurrentTime = T0 + 600;                         /* crashed at T0 + 130 */
+  restart(0);                                     /* no heartbeat */
+  assert_true(overlaps(T0 + 120, T0 + 130, &open_hit));
+  assert_true(open_hit);
+  assert_false(overlaps(T0 + 50, T0 + 99, &open_hit));
+  CurrentTime = T0 + 1200;
+  restart(T0 + 50);                               /* one from before the link */
+  assert_true(overlaps(T0 + 100, T0 + 110, &open_hit));
+  assert_false(overlaps(T0 + 50, T0 + 99, &open_hit));
+}
+
+/** While a store's absence is not stored, the flush says so: the heartbeat
+ * is held then (ircd.c), so a restart opens it no later than it left. */
+static void a_flush_counts_what_is_still_not_stored(void **state)
+{
+  absence_close(&srv_c);
+  put_fails = 1;
+  CurrentTime = T0 + 60;
+  absence_open(&srv_c);                           /* the SQUIT's write fails */
+  assert_int_equal(chathistory_absences_flush(), 1);
+  assert_true(rows[row_of("c.test")].linked);     /* the disk: still linked */
+  put_fails = 0;
+  assert_int_equal(chathistory_absences_flush(), 0);
+  assert_false(rows[row_of("c.test")].linked);
+}
+
+/** A boot that read the absences only in part takes every store as away,
+ * until the stale-data limit. */
+static void a_partial_boot_read_is_away(void **state)
+{
+  each_partial = 1;
+  chathistory_boot_absences();
+  assert_true(store_away_now());
+  CurrentTime = T0 + 14 * DAY;
+  assert_true(store_away_now());
+  CurrentTime = T0 + 14 * DAY + 1;
+  assert_false(store_away_now());
+}
+
+/** A full table folds its oldest interval into the next oldest, keeping
+ * the later end of the two (the clock went back between them). */
+static void the_fold_keeps_the_later_end(void **state)
+{
+  int open_hit, i;
+
+  CurrentTime = T0 + 1000;                        /* the oldest: 1000-1500 */
+  absence_open(&srv_c);
+  CurrentTime = T0 + 1500;
+  absence_close(&srv_c);
+  CurrentTime = T0 + 1100;                        /* back: 1100-1200 */
+  absence_open(&srv_c);
+  CurrentTime = T0 + 1200;
+  absence_close(&srv_c);
+  for (i = 0; i < HISTORY_ABSENCES_MAX - 1; i++) {   /* fills, then folds */
+    CurrentTime = T0 + 2000 + 100 * i;
+    absence_open(&srv_c);
+    CurrentTime += 10;
+    absence_close(&srv_c);
+  }
+  assert_true(overlaps(T0 + 1400, T0 + 1450, &open_hit));
+}
+
+/** The clock back while a store is away: its absence ends no sooner than
+ * it started. */
+static void a_close_before_the_open_ends_at_the_open(void **state)
+{
+  int open_hit;
+
+  CurrentTime = T0 + 1000;
+  absence_open(&srv_c);
+  CurrentTime = T0 + 500;
+  absence_close(&srv_c);
+  assert_true(overlaps(T0 + 1000, T0 + 1000, &open_hit));
+  assert_false(open_hit);
+  assert_false(overlaps(T0 + 600, T0 + 900, &open_hit));
 }
 
 int main(void)
@@ -265,6 +613,21 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_closed_absence_keeps_its_own_rule, setup, teardown),
     cmocka_unit_test_setup_teardown(a_new_absence_after_a_forgotten_one_starts_now, setup, teardown),
     cmocka_unit_test_setup_teardown(only_the_forgotten_absence_goes, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_split_outlives_two_restarts, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_store_linked_at_the_restart_is_away_from_then, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_time_from_the_future_is_now, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_forgotten_store_goes_from_the_disk, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_failed_write_is_tried_again, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_ulined_server_has_no_absence, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_closed_split_from_the_future_keeps_its_end, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_store_still_linked_writes_nothing, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_store_back_ulined_is_forgotten, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_flushed_empty_record_goes, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_crash_before_the_heartbeat_opens_at_the_link, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_flush_counts_what_is_still_not_stored, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_partial_boot_read_is_away, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_fold_keeps_the_later_end, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_close_before_the_open_ends_at_the_open, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

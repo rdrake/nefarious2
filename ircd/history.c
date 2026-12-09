@@ -107,6 +107,15 @@ static struct Timer history_trim_timer;
 static int history_trim_pass_pending = 0;
 /** history_trim_start ran: the slice timer is initialised. */
 static int history_trim_started = 0;
+/** The floor the last finished age-out pass deleted under (epoch ms; 0:
+ * none finished in this run): every row below it is gone, whatever the
+ * retention reads now (history_trimmed_floor_ms).  With the floor at the
+ * open pass's start (a later start resumes the walk with its own, higher
+ * one) and the engine's finished-pass count last seen; all three start
+ * again with the engine (history_init). */
+static uint64_t trim_done_floor_ms;
+static uint64_t trim_pass_floor_ms;
+static unsigned long trim_passes_seen;
 
 /** Hint a history CF's compaction once this many of its keys were
  * deleted since its last hint, whatever deleted them
@@ -181,6 +190,7 @@ static void history_recv_owner_trimmed(const char *const *targets,
                                        const uint64_t *newest_ms, int count);
 static void recv_alive_write(void);
 static void recv_floor_trim(uint64_t now_ms, int days);
+static uint64_t local_floor_at(uint64_t now_ms, int days);
 static void history_recv_store_lost(const char *target, const char *timestamp);
 static void history_trim_emptied(const char **targets, int count);
 static int history_trim_parse(const void *val, size_t vlen,
@@ -603,6 +613,8 @@ int history_init(const char *dbpath)
       history_db_env = NULL;
       return -1;
     }
+    trim_done_floor_ms = trim_pass_floor_ms = 0;
+    trim_passes_seen = 0;
     /* A per-owner eviction clips the channel's receive windows (Q1). */
     htrim_set_owner_trimmed_cb(history_recv_owner_trimmed);
   }
@@ -896,6 +908,11 @@ static void history_trim_warn_evict(void)
                        (unsigned long long)cap);
 }
 
+uint64_t history_trimmed_floor_ms(void)
+{
+  return trim_done_floor_ms;
+}
+
 void history_trim_tick(int pass_start)
 {
   struct htrim_params p;
@@ -925,6 +942,7 @@ void history_trim_tick(int pass_start)
    * backfill). */
   if (pass_start) {
     htrim_pass_start(&p);
+    trim_pass_floor_ms = local_floor_at(p.now_ms, p.retention_days);
     /* Coverage grows as days pass: the floor ages a whole day with no
      * slice moving it.  The callback re-reads history_coverage_days()
      * and tells peers only a change. */
@@ -944,6 +962,20 @@ void history_trim_tick(int pass_start)
                 "history: trim slices running again after %d failed",
                 history_trim_fail_streak);
     history_trim_fail_streak = 0;
+    if (htrim_ageout_finished() != trim_passes_seen) {
+      /* An age-out pass finished in this slice: what it deleted under is
+       * gone.  Only then -- a slice of any other phase (the accounting
+       * scan, the cap, an emergency) deletes nothing by age.  The lower
+       * of the floor at its start and now: retention raised mid-pass
+       * stopped the walk short of the first. */
+      uint64_t done = local_floor_at(p.now_ms, p.retention_days);
+
+      trim_passes_seen = htrim_ageout_finished();
+      if (trim_pass_floor_ms < done)
+        done = trim_pass_floor_ms;
+      if (done > trim_done_floor_ms)
+        trim_done_floor_ms = done;
+    }
     if (rc == 1)
       history_trim_arm();
     return;
@@ -3561,6 +3593,17 @@ static const char recv_peer_key[] = "\0recv_peer";
 static uint64_t recv_peer_ms;           /**< the row's value (0: none) */
 static int recv_peers_now;              /**< storage peers linked right now */
 
+/** One meta row per storage peer (H1): m_chathistory.c's absences of that
+ * store, under "\0recv_absence:" and its name case-folded -- a meta row as
+ * the others (no channel key can meet it, the casefold migration leaves
+ * it, the boot walk skips it).  The value is one byte, whether the store
+ * was linked and caught up here, then each interval's start and end (unix
+ * seconds, 8 bytes LE each; end 0: still away).  Written as they change
+ * (history_recv_absences_put), read at boot (history_recv_absences_each). */
+static const char recv_absence_prefix[] = "\0recv_absence:";
+#define RECV_ABSENCE_PLEN (sizeof(recv_absence_prefix) - 1)
+#define RECV_ABSENCE_KMAX (RECV_ABSENCE_PLEN + HOSTLEN)
+
 /** The heartbeat's period: ircd.c's minute timer (presence_alive_callback). */
 #define RECV_ALIVE_PERIOD_MS 60000LL
 /** How far a stored mark may legitimately pass the stored heartbeat (R42):
@@ -3685,9 +3728,17 @@ static void recv_floor_write(void)
   db_writebatch_destroy(wb);
 }
 
-/** Write the heartbeat (recv_alive_key) as now, and the high-water floor
- * (recv_floor_key, raised first to the floor as it is now) in the same
- * batch. */
+/** While set, the heartbeat stays where it is (history_recv_alive_hold). */
+static int recv_alive_held;
+
+void history_recv_alive_hold(int held)
+{
+  recv_alive_held = held != 0;
+}
+
+/** Write the heartbeat (recv_alive_key) as now -- unless it is held -- and
+ * the high-water floor (recv_floor_key, raised first to the floor as it is
+ * now) in the same batch. */
 static void recv_alive_write(void)
 {
   unsigned char v[8], f[8];
@@ -3705,8 +3756,9 @@ static void recv_alive_write(void)
     return;
   /* While a storage peer is linked the recv_peer row moves with the
    * heartbeat (W5 Push F, I-1), in the same batch. */
-  if (db_writebatch_put(wb, history_cf_recv, recv_alive_key, RECV_ALIVE_KLEN,
-                        v, sizeof v) == DB_OK
+  if ((recv_alive_held
+       || db_writebatch_put(wb, history_cf_recv, recv_alive_key, RECV_ALIVE_KLEN,
+                            v, sizeof v) == DB_OK)
       && db_writebatch_put(wb, history_cf_recv, recv_floor_key, RECV_FLOOR_KLEN,
                            f, sizeof f) == DB_OK
       && (recv_peers_now <= 0
@@ -3802,6 +3854,113 @@ static uint64_t recv_meta_read(const char *key, size_t klen)
 static uint64_t recv_alive_read(void)
 {
   return recv_meta_read(recv_alive_key, RECV_ALIVE_KLEN);
+}
+
+/** Store @a name's absence row key into @a key.  @return Its length. */
+static size_t recv_absence_key(char key[RECV_ABSENCE_KMAX], const char *name)
+{
+  size_t n = strlen(name);
+
+  if (n > HOSTLEN)
+    n = HOSTLEN;
+  memcpy(key, recv_absence_prefix, RECV_ABSENCE_PLEN);
+  db_casefold_bytes(key + RECV_ABSENCE_PLEN, name, n);
+  return RECV_ABSENCE_PLEN + n;
+}
+
+int history_recv_absences_put(const char *name, time_t linked, const int64_t *iv, int n)
+{
+  unsigned char v[1 + 16 * HISTORY_ABSENCES_MAX + 8];
+  char key[RECV_ABSENCE_KMAX];
+  size_t klen;
+  struct db_writebatch *wb;
+  int i, rc;
+
+  if (!history_available || !history_cf_recv)
+    return 0;            /* nothing is kept: nothing to retry */
+  if (n > HISTORY_ABSENCES_MAX)
+    n = HISTORY_ABSENCES_MAX;
+  klen = recv_absence_key(key, name);
+  wb = db_writebatch_new(history_db_env);
+  if (!wb)
+    return -1;
+  if (!linked && n == 0)
+    rc = db_writebatch_del(wb, history_cf_recv, key, klen);
+  else {
+    v[0] = linked ? 1 : 0;
+    for (i = 0; i < 2 * n; i++)
+      rcv_ms_pack(iv[i], v + 1 + 8 * i);
+    if (linked)   /* since when: the boot's bound when no heartbeat is */
+      rcv_ms_pack((int64_t)linked, v + 1 + 16 * n);
+    rc = db_writebatch_put(wb, history_cf_recv, key, klen, v,
+                           (size_t)(1 + 16 * n + (linked ? 8 : 0)));
+  }
+  if (rc == DB_OK)
+    rc = db_writebatch_commit(wb, /*sync_durably=*/0);
+  db_writebatch_destroy(wb);
+  if (rc != DB_OK) {
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "history: storage peer %s's absences not stored: %s; tried "
+              "again each minute", name, db_strerror(rc));
+    return -1;
+  }
+  return 0;
+}
+
+int history_recv_absences_each(void (*cb)(const char *name, time_t linked,
+                                          const int64_t *iv, int n, time_t alive))
+{
+  struct db_iter *it;
+  time_t alive = (time_t)(recv_alive_read() / 1000ULL);
+  int rc, rows = 0;
+
+  if (!history_available || !history_cf_recv)
+    return 0;
+  it = history_prefix_iter(history_cf_recv, NULL, recv_absence_prefix,
+                           RECV_ABSENCE_PLEN);
+  if (!it) {
+    log_write(LS_SYSTEM, L_CRIT, 0,
+              "history: storage peers' absences not read (no iterator): "
+              "every storage peer is taken as away, so channel pages over a "
+              "span not received here are partial, until the stale-data limit");
+    return -1;
+  }
+  for (rc = db_iter_seek(it, recv_absence_prefix, RECV_ABSENCE_PLEN);
+       rc == DB_OK && db_iter_valid(it); rc = db_iter_next(it)) {
+    size_t kl = 0, vl = 0;
+    const char *k = (const char *)db_iter_key(it, &kl);
+    const unsigned char *v = (const unsigned char *)db_iter_value(it, &vl);
+    char name[HOSTLEN + 1];
+    int64_t iv[2 * HISTORY_ABSENCES_MAX], linked = 0;
+    size_t tail;
+    int i, n;
+
+    /* A linked row ends with since when (8 bytes); one not linked does
+     * not. */
+    tail = (v && vl >= 1 && v[0]) ? 8 : 0;
+    if (kl <= RECV_ABSENCE_PLEN || kl > RECV_ABSENCE_KMAX || !v || vl < 1 + tail
+        || (vl - 1 - tail) % 16 != 0 || (vl - 1 - tail) / 16 > HISTORY_ABSENCES_MAX)
+      continue;   /* not one this build wrote: ignored */
+    n = (int)((vl - 1 - tail) / 16);
+    for (i = 0; i < 2 * n; i++)
+      (void)rcv_ms_unpack(v + 1 + 8 * i, 8, &iv[i]);
+    if (tail && (rcv_ms_unpack(v + 1 + 16 * n, 8, &linked) != 0 || linked <= 0))
+      linked = 1;   /* linked, since when unknown: the heartbeat bounds it */
+    memcpy(name, k + RECV_ABSENCE_PLEN, kl - RECV_ABSENCE_PLEN);
+    name[kl - RECV_ABSENCE_PLEN] = '\0';
+    cb(name, (time_t)linked, iv, n, alive);
+    rows++;
+  }
+  db_iter_close(it);
+  if (rc != DB_OK && rc != DB_NOTFOUND) {
+    log_write(LS_SYSTEM, L_CRIT, 0,
+              "history: storage peers' absences read only in part (%d rows: "
+              "%s); every storage peer is taken as away, and pages over any "
+              "span are partial, until the stale-data limit", rows,
+              db_strerror(rc));
+    return -1;
+  }
+  return 0;
 }
 
 /** Read the record under @a key into *@a r (zeroed when there is none).
