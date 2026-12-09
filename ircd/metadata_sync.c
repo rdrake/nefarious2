@@ -224,6 +224,28 @@ void metadata_emit_channel_versioned(struct Client *src, struct Client *one,
   md_emit_versioned(src, one, butone, '%', chname, key, v);
 }
 
+int metadata_account_memory_keys(const char *account, const char *key,
+                                 int *held)
+{
+  struct Client *cptr;
+  int most = 0, n;
+
+  *held = 0;
+  if (!account || !account[0])
+    return 0;
+  for (cptr = GlobalClientList; cptr; cptr = cli_next(cptr)) {
+    if (!IsUser(cptr) || !cli_user(cptr) || !cli_user(cptr)->account[0]
+        || ircd_strcmp(cli_user(cptr)->account, account) != 0)
+      continue;
+    if (key && metadata_get_client(cptr, key))
+      *held = 1;
+    n = metadata_count_client(cptr);
+    if (n > most)
+      most = n;
+  }
+  return most;
+}
+
 int metadata_account_live_vis(const char *account, const char *key, int *vis)
 {
   struct Client *cptr;
@@ -304,13 +326,18 @@ int metadata_account_write(struct Client *src, const char *account,
                 "not sent", account, key);
       return -1;
     }
-  } else if (!value) {
-    /* No store: a delete is told as the memory entry it removes was
-     * visible, as the stored row says it with a store (md_notify_vis()). */
-    int ovis;
+  } else {
+    /* No store: the write's stamp is noted, so a peer's older row of the
+     * key that arrives later is dropped (metadata_memory_stamp_take). */
+    (void)metadata_memory_stamp_take(account, key, &st, !value);
+    /* A delete is told as the memory entry it removes was visible, as the
+     * stored row says it with a store (md_notify_vis()). */
+    if (!value) {
+      int ovis;
 
-    if (metadata_account_live_vis(account, key, &ovis))
-      nvis = ovis;
+      if (metadata_account_live_vis(account, key, &ovis))
+        nvis = ovis;
+    }
   }
 
   /* Memory and mode flags whatever the row said before (a mode already so

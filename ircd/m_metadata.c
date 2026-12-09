@@ -910,6 +910,15 @@ static int metadata_check_received(struct Client *target_client,
     if (!metadata_get_client(target_client, key)
         && metadata_count_client(target_client) >= ceiling)
       return METADATA_CEILING_KEYS;
+  } else if (account_name && !metadata_lmdb_is_available()) {
+    /* No store (M8 fix round): the account's keys are what memory holds
+     * of it here, and so is the ceiling's count; a key held already is an
+     * update. */
+    int held;
+
+    if (metadata_account_memory_keys(account_name, key, &held) >= ceiling
+        && !held)
+      return METADATA_CEILING_KEYS;
   } else if (account_name) {
     char scratch[METADATA_VALUE_LEN];
 
@@ -3032,6 +3041,181 @@ static int ms_metadata_pull_end(struct Client *cptr, struct Client *sptr,
   return 0;
 }
 
+/* With no store, the stamp of the last row taken or written of each
+ * account key (metadata_memory_stamp_take): per account (folded, a chained
+ * hash), its keys in a list.  A delete of a key no client here holds is
+ * not noted: there is nothing here for an older row to undo.  Bounded: an
+ * account keeps at most MD_MEM_BY_N keys, a new one past them taking the
+ * place of its own oldest-stamped; past MD_MEM_STAMPS_MAX keys in all a
+ * new key takes the place of the oldest-stamped key of the account holding
+ * the most (logged once), so a new key is always judged, and no crowd of
+ * accounts or keys pushes out a small account's entries before its own.
+ * The accounts are listed by how many keys they hold (md_mem_by_n). */
+#define MD_MEM_STAMPS_BUCKETS 1024
+#define MD_MEM_STAMPS_MAX     65536
+#define MD_MEM_BY_N           1024   /* also the most one account keeps */
+struct md_mem_key {
+  struct md_mem_key *next;
+  struct md_stamp st;
+  char key[METADATA_KEY_LEN];    /* case-sensitive */
+};
+struct md_mem_acct {
+  struct md_mem_acct *next;      /* its hash chain */
+  struct md_mem_acct *nnext, *nprev;   /* its md_mem_by_n list */
+  struct md_mem_key *keys;
+  unsigned int n;
+  char name[ACCOUNTLEN + 1];     /* folded */
+};
+static struct md_mem_acct *md_mem_stamps[MD_MEM_STAMPS_BUCKETS];
+static struct md_mem_acct *md_mem_by_n[MD_MEM_BY_N + 1];   /* [n]: holding n */
+static unsigned int md_mem_by_n_top;   /* no list above it is non-empty */
+static unsigned int md_mem_stamps_n;   /* keys, all accounts */
+
+static unsigned int md_mem_chain(const char *name)
+{
+  unsigned int h = 2166136261u;
+
+  for (; *name; name++)
+    h = (h ^ (unsigned char)*name) * 16777619u;
+  return h % MD_MEM_STAMPS_BUCKETS;
+}
+
+/** Take @a a out of its md_mem_by_n list (one holding no key is in none). */
+static void md_mem_by_n_out(struct md_mem_acct *a)
+{
+  unsigned int i = a->n;
+
+  if (!a->n)
+    return;
+  if (a->nprev)
+    a->nprev->nnext = a->nnext;
+  else
+    md_mem_by_n[i] = a->nnext;
+  if (a->nnext)
+    a->nnext->nprev = a->nprev;
+  a->nnext = a->nprev = NULL;
+}
+
+static void md_mem_by_n_in(struct md_mem_acct *a)
+{
+  unsigned int i = a->n;
+
+  if (!a->n)
+    return;
+  a->nprev = NULL;
+  a->nnext = md_mem_by_n[i];
+  if (a->nnext)
+    a->nnext->nprev = a;
+  md_mem_by_n[i] = a;
+  if (i > md_mem_by_n_top)
+    md_mem_by_n_top = i;
+}
+
+/** The table is full: drop the oldest-stamped key of the account holding
+ * the most, and that account if it holds no more (not @a keep, the
+ * account about to take a key). */
+static void md_mem_evict(struct md_mem_acct *keep)
+{
+  struct md_mem_acct *v, **ap;
+  struct md_mem_key **kp, **oldp;
+  static int told;
+
+  while (md_mem_by_n_top > 0 && !md_mem_by_n[md_mem_by_n_top])
+    md_mem_by_n_top--;
+  v = md_mem_by_n[md_mem_by_n_top];
+  if (!v)
+    return;
+  if (!told) {
+    told = 1;
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "metadata: no store, and the stamp table is full (%d keys): "
+              "the account holding the most loses its oldest", MD_MEM_STAMPS_MAX);
+  }
+  for (oldp = kp = &v->keys; *kp; kp = &(*kp)->next)
+    if (md_stamp_cmp(&(*kp)->st, &(*oldp)->st) < 0)
+      oldp = kp;
+  {
+    struct md_mem_key *k = *oldp;
+
+    *oldp = k->next;
+    MyFree(k);
+  }
+  md_mem_by_n_out(v);
+  v->n--;
+  md_mem_stamps_n--;
+  md_mem_by_n_in(v);
+  if (!v->n && v != keep) {
+    for (ap = &md_mem_stamps[md_mem_chain(v->name)]; *ap != v; ap = &(*ap)->next)
+      ;
+    *ap = v->next;
+    MyFree(v);
+  }
+}
+
+int metadata_memory_stamp_take(const char *account, const char *key,
+                               const struct md_stamp *st, int del)
+{
+  struct md_mem_acct *a;
+  struct md_mem_key *k, *old;
+  char name[ACCOUNTLEN + 1];
+  size_t al, i;
+  unsigned int h;
+  int held = 0;
+
+  if (!account || !key || !st)
+    return 1;
+  al = strlen(account);
+  if (al > ACCOUNTLEN || strlen(key) >= METADATA_KEY_LEN)
+    return 1;
+  for (i = 0; i < al; i++)
+    name[i] = ToLower(account[i]);   /* as ircd_strcmp compares accounts */
+  name[al] = '\0';
+  h = md_mem_chain(name);
+  for (a = md_mem_stamps[h]; a; a = a->next)
+    if (!strcmp(a->name, name))
+      break;
+  if (a)
+    for (k = a->keys; k; k = k->next)
+      if (!strcmp(k->key, key)) {
+        if (md_stamp_cmp(st, &k->st) <= 0)
+          return 0;
+        k->st = *st;
+        return 1;
+      }
+  if (del) {
+    (void)metadata_account_memory_keys(account, key, &held);
+    if (!held)
+      return 1;   /* nothing here to undo: taken, not noted */
+  }
+  if (a && a->n >= MD_MEM_BY_N) {
+    /* Its own oldest goes: one account's list stays short. */
+    for (old = k = a->keys; k; k = k->next)
+      if (md_stamp_cmp(&k->st, &old->st) < 0)
+        old = k;
+    ircd_strncpy(old->key, key, sizeof(old->key));
+    old->st = *st;
+    return 1;
+  }
+  if (!a) {
+    a = (struct md_mem_acct *)MyCalloc(1, sizeof(*a));
+    memcpy(a->name, name, al + 1);
+    a->next = md_mem_stamps[h];
+    md_mem_stamps[h] = a;
+  }
+  if (md_mem_stamps_n >= MD_MEM_STAMPS_MAX)
+    md_mem_evict(a);
+  k = (struct md_mem_key *)MyCalloc(1, sizeof(*k));
+  ircd_strncpy(k->key, key, sizeof(k->key));
+  k->st = *st;
+  k->next = a->keys;
+  a->keys = k;
+  md_mem_by_n_out(a);
+  a->n++;
+  md_mem_by_n_in(a);
+  md_mem_stamps_n++;
+  return 1;
+}
+
 /** MD =account: the W4 stamped account-metadata row (classify,
  * md_wire_key_valid, md_stamp_parse, the forward-clock-skew refusal,
  * chunk reassembly on the LINK's state, the limits rule every other
@@ -3213,7 +3397,30 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
       vis = md_notify_vis(&old, &in, vis);
   }
 
-  merge_rc = metadata_account_merge(account_name, wire_key, &in);
+  /* No store here (M8): the servers behind this one still need the row,
+   * so it is taken -- applied to memory and relayed unchanged, as the
+   * unstamped form does: a hub whose store did not open must not cut
+   * account metadata off for everything behind it.  It is judged against
+   * the stamp of the last row of the key taken or written here
+   * (metadata_memory_stamp_take): one no later is dropped, as a merge
+   * drops it -- a side relinking after missing a later write sends its
+   * older row, and taking that would undo the write here, and with a
+   * mode key flip the user's live mode network-wide.  The receive
+   * ceiling counts memory (metadata_check_received).  A delete is told
+   * as the entry it removes was visible, and to nobody when this server
+   * held none (metadata_account_live_vis reads memory without a store). */
+  if (!metadata_lmdb_is_available()) {
+    if (!metadata_memory_stamp_take(account_name, wire_key, &in.st, tombstone))
+      return 0;   /* no later than what is held here: kept, no relay */
+    merge_rc = 1;
+    if (tombstone && !metadata_account_live_vis(account_name, wire_key, &vis))
+      merge_rc = 2;
+    /* Its stamp is seen, as a merge sees it (M8 fix round): a write made
+     * here after this row, by a client that saw it, must not get an
+     * earlier stamp from a clock behind the writer's. */
+    metadata_stamp_seen(&in.st);
+  } else
+    merge_rc = metadata_account_merge(account_name, wire_key, &in);
   if (merge_rc != 1 && merge_rc != 2)
     return 0;   /* kept the local version (0), or a store error (-1): no relay */
 
