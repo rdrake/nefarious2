@@ -71,6 +71,9 @@ struct MdSyncLink {
                                         *   sequence number, 0 = none */
   unsigned int eob_requests_sent;  /**< "MD ?" batches sent so far this
                                       *   sweep, for the completion log line */
+  unsigned int eob_answers;        /**< of those, answered ("MD .") */
+  time_t eob_deadline;             /**< when the outstanding one is given
+                                      *   up on (M6), 0 = none */
 
   /** Review b4: the accounts this server pulled back from this link after
    * answering its pull of an account we hold a CLEAR floor for, with when
@@ -303,8 +306,9 @@ extern void mdsync_note_pulled(const char *account, char scope);
  * Sends the first <=16-account "MD ? <seq> <scope> ..." batch itself;
  * mdsync_on_pull_end sends the rest, one batch in flight at a time.  A
  * no-op when @a link is not IRCv3-aware, storage is unavailable, or no
- * account is attached anywhere.  The queue is freed with the link
- * (mdsync_link_free) if it never finishes draining.
+ * account is attached anywhere.  A request unanswered past
+ * MDSYNC_PULL_DEADLINE is given up (mdsync_sweep_check); the queue is
+ * freed with the link (mdsync_link_free) if it never finishes draining.
  * @param[in] link The directly-connected server that just finished its
  *            burst to us.
  */
@@ -323,5 +327,17 @@ extern void mdsync_link_eob(struct Client *link);
  * @param[in] seq The sequence number it echoed back.
  */
 extern void mdsync_on_pull_end(struct Client *link, unsigned long seq);
+
+/** Seconds an end-of-burst re-pull request may go unanswered (M6). */
+#define MDSYNC_PULL_DEADLINE 60
+
+/** Give up on every end-of-burst re-pull request past its deadline (M6),
+ * run by a periodic timer while any sweep is out.  A link that answered
+ * an earlier request of its sweep is sent the next batch (one pull it
+ * did not answer -- refused, or lost -- does not stall the rest); one
+ * that has answered none is not asking along (an older fork peer, or
+ * one that does not see this server as IRCv3-aware) and its sweep ends.
+ * Either is logged. */
+extern void mdsync_sweep_check(void);
 
 #endif /* INCLUDED_metadata_sync_h */
