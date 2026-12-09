@@ -2938,6 +2938,7 @@ static int ms_metadata_pull(struct Client *cptr, struct Client *sptr,
   unsigned long seq;
   char scope;
   char *accounts[16];
+  const char *resume = NULL;
   int n;
 
   if (!MyConnect(cptr) || sptr != cptr || !IsServer(sptr))
@@ -2973,7 +2974,17 @@ static int ms_metadata_pull(struct Client *cptr, struct Client *sptr,
   if (n < 0)
     return 0;
 
-  mdsync_answer_pull(cptr, seq, scope, accounts, n);
+  /* M1: "+<key>" after the account resumes an answer that was cut. */
+  if (parc >= 6 && parv[5]) {
+    if (parv[5][0] != '+' || n != 1) {
+      /* Answered all the same, empty: a sweep waits on its end line. */
+      sendcmdto_one(&me, CMD_METADATA, cptr, ". %lu", seq);
+      return 0;
+    }
+    resume = parv[5] + 1;
+  }
+
+  mdsync_answer_pull(cptr, seq, scope, accounts, n, resume);
   return 0;
 }
 
@@ -3029,6 +3040,18 @@ static int ms_metadata_pull_end(struct Client *cptr, struct Client *sptr,
   }
 
   mdsync_on_pull_end(cptr, seq);
+  /* M1: the accounts this answer was cut for, and for a resumed answer
+   * the key to resume after; an older requester read parv[2] alone. */
+  if (parc >= 4 && parv[3] && parv[3][0]) {
+    const char *resume = NULL;
+
+    if (parc >= 5 && parv[4]) {
+      if (parv[4][0] != '+')
+        return 0;
+      resume = parv[4] + 1;
+    }
+    mdsync_on_pull_cut(cptr, seq, parv[3], resume);
+  }
   return 0;
 }
 

@@ -1066,6 +1066,135 @@ int metadata_account_foreach_version(const char *account,
   return visited;
 }
 
+/** See include/metadata.h. */
+/** The key part of @a it's entry under @a prefix (@a len set), or NULL
+ * once it is past the prefix. */
+static const char *walk_key(struct db_iter *it, const char *prefix,
+                            size_t prefixlen, size_t *len)
+{
+  const char *k;
+  size_t klen;
+
+  if (!db_iter_valid(it))
+    return NULL;
+  k = (const char *)db_iter_key(it, &klen);
+  if (klen < prefixlen || memcmp(k, prefix, prefixlen) != 0)
+    return NULL;
+  *len = klen - prefixlen;
+  return k + prefixlen;
+}
+
+/** See include/metadata.h.  Both column families are walked side by
+ * side in key order: a value row with its clock row is a live row, a
+ * value row alone one stored before stamps (0.0.0, as
+ * metadata_account_foreach_version reads it), a tombstone clock row alone
+ * a deleted key. */
+int metadata_account_foreach_version_after(const char *account,
+                     const char *after,
+                     int (*cb)(const char *key, const struct md_version *v, void *arg),
+                     void *arg)
+{
+  struct db_iter *vit, *cit;
+  char seek[CHANNELLEN + 2 + 160];
+  size_t prefixlen, afterlen;
+  int visited = 0;
+
+  if (!metadata_lmdb_available || !account || !after || !cb)
+    return -1;
+
+  prefixlen = strlen(account);
+  afterlen = strlen(after);
+  if (prefixlen > CHANNELLEN || afterlen >= 160)
+    return -1;
+  db_casefold_bytes(seek, account, prefixlen);
+  seek[prefixlen++] = KEY_SEP;
+  db_casefold_bytes(seek + prefixlen, after, afterlen);
+
+  vit = db_iter_open(metadata_db_env, metadata_cf, /*snap=*/NULL);
+  cit = db_iter_open(metadata_db_env, metadata_clock_cf, /*snap=*/NULL);
+  if (!vit || !cit) {
+    if (vit)
+      db_iter_close(vit);
+    if (cit)
+      db_iter_close(cit);
+    return -1;
+  }
+  db_iter_seek(vit, seek, prefixlen + afterlen);
+  db_iter_seek(cit, seek, prefixlen + afterlen);
+
+  for (;;) {
+    size_t vl = 0, cl = 0, kl;
+    const char *vk = walk_key(vit, seek, prefixlen, &vl);
+    const char *ck = walk_key(cit, seek, prefixlen, &cl);
+    const char *k;
+    int cmp, have_clock = 0, tombstone = 0, vis = METADATA_VIS_PUBLIC;
+    char keybuf[160];
+    char valbuf[METADATA_VALUE_LEN];
+    struct md_stamp st = { 0, 0, 0 };
+    struct md_version v;
+
+    if (!vk && !ck)
+      break;
+    if (!vk)
+      cmp = 1;
+    else if (!ck)
+      cmp = -1;
+    else {
+      cmp = memcmp(vk, ck, vl < cl ? vl : cl);
+      if (!cmp)
+        cmp = vl < cl ? -1 : vl > cl ? 1 : 0;
+    }
+    k = cmp <= 0 ? vk : ck;
+    kl = cmp <= 0 ? vl : cl;
+    if (cmp >= 0) {
+      size_t cvlen;
+      const void *cvbuf = db_iter_value(cit, &cvlen);
+
+      have_clock = md_clock_decode((const char *)cvbuf, cvlen, &st,
+                                   &tombstone) == 0;
+    }
+
+    memset(&v, 0, sizeof(v));
+    v.vis = METADATA_VIS_PUBLIC;
+    if ((kl == afterlen && memcmp(k, seek + prefixlen, afterlen) == 0)
+        || kl >= sizeof(keybuf))
+      v.vlen = (size_t)-1;   /* the key resumed after, or too long: skip */
+    else {
+      memcpy(keybuf, k, kl);
+      keybuf[kl] = '\0';
+    }
+
+    if (cmp <= 0)
+      db_iter_next(vit);
+    if (cmp >= 0)
+      db_iter_next(cit);
+    if (v.vlen == (size_t)-1)
+      continue;
+
+    if (cmp <= 0) {   /* a value row */
+      if (metadata_account_get_vis(account, keybuf, valbuf, sizeof(valbuf),
+                                   &vis) != 0)
+        continue;   /* expired TTL row or decode error */
+      if (have_clock && !tombstone)
+        v.st = st;  /* else stored before stamps: 0.0.0 */
+      v.vis = vis;
+      v.value = valbuf;
+      v.vlen = strlen(valbuf);
+    } else if (have_clock && tombstone) {
+      v.st = st;
+      v.tombstone = 1;
+    } else
+      continue;     /* a live stamp with no value row: nothing to send */
+
+    visited++;
+    if (cb(keybuf, &v, arg) != 0)
+      break;
+  }
+  db_iter_close(vit);
+  db_iter_close(cit);
+  return visited;
+}
+
 /*
  * Read Marker API (IRCv3 draft/read-marker)
  *
@@ -1814,6 +1943,7 @@ int metadata_account_put_versioned(const char *account, const char *key, const c
 int metadata_account_get_version(const char *account, const char *key, struct md_version *out, char *valbuf, size_t vlen) { (void)account; (void)key; (void)out; (void)valbuf; (void)vlen; return -1; }
 int metadata_account_merge(const char *account, const char *key, const struct md_version *in) { (void)account; (void)key; (void)in; return -1; }
 int metadata_account_foreach_version(const char *account, int (*cb)(const char *key, const struct md_version *v, void *arg), void *arg) { (void)account; (void)cb; (void)arg; return -1; }
+int metadata_account_foreach_version_after(const char *account, const char *after, int (*cb)(const char *key, const struct md_version *v, void *arg), void *arg) { (void)account; (void)after; (void)cb; (void)arg; return -1; }
 int metadata_readmarker_get(const char *account, const char *target, char *timestamp) { (void)account; (void)target; (void)timestamp; return -1; }
 int metadata_readmarker_set(const char *account, const char *target, const char *timestamp) { (void)account; (void)target; (void)timestamp; return -1; }
 int metadata_readmarker_foreach(const char *account, int (*cb)(const char *target, const char *ts, void *arg), void *arg) { (void)account; (void)cb; (void)arg; return -1; }
