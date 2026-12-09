@@ -139,6 +139,7 @@ CMOCKA_TESTPROGS = \
 	persistence_profile_cmocka \
 	conf_include_cmocka \
 	gitsync_timer_cmocka \
+	replay_slot_cmocka \
 	gitsync_content_cmocka \
 	send_label_cmocka \
 	ml_discard_cmocka \
@@ -277,6 +278,7 @@ DEP_SRC = \
 	persistence_profile_cmocka.c \
 	conf_include_cmocka.c \
 	gitsync_timer_cmocka.c \
+	replay_slot_cmocka.c \
 	gitsync_content_cmocka.c \
 	send_label_cmocka.c \
 	ml_discard_cmocka.c \
@@ -1258,6 +1260,16 @@ CONF_INCLUDE_CMOCKA_OBJS = conf_include_cmocka.o ../ircd_string.o ../match.o \
 	../ircd_snprintf.o
 conf_include_cmocka: $(CONF_INCLUDE_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(CONF_INCLUDE_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# replay_slot tests - a bouncer catch-up leg waiting for a federation
+# request slot: one deadline per wait, waits keyed by their own number, no
+# wait after one ran out.  Includes the real ../ircd_events.c (the timer
+# queue) and ../replay.c, garbage-collected; the leg itself is the test's.
+replay_slot_cmocka.o: ${srcdir}/replay_slot_cmocka.c ../ircd_events.c ../replay.c
+	${CC} ${CFLAGS} -Wno-unused -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/replay_slot_cmocka.c
+
+replay_slot_cmocka: replay_slot_cmocka.o
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections replay_slot_cmocka.o $(CMOCKA_LIBS)
 
 # gitsync_timer tests - GitSync's first sync runs a second after GitSync
 # starts, from the event loop, once (a rehash while it runs schedules none,
