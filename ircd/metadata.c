@@ -3091,9 +3091,9 @@ static void prereg_clear_keys(void *arg, const struct md_stamp *st,
 /** No store (b2): the session's keys are what its OTHER connections hold
  * in memory -- a revived ghost's (its memory is the session's), a device's
  * primary.  Never the registering client's own memory (review a2): with no
- * store metadata_load_account() empties it (M8) and the notes put the
- * client's own before-connect values back, so every note would compare
- * equal to itself.  A fresh registration has no other holder: every key reads
+ * store metadata_load_account() does not replace it, so it holds the
+ * client's own before-connect values, and every note would compare equal
+ * to itself.  A fresh registration has no other holder: every key reads
  * as no row. */
 static struct Client *nostore_holder(struct prereg_merge_ctx *c)
 {
@@ -3123,9 +3123,8 @@ static void nostore_clear_keys(void *arg, const struct md_stamp *st,
   struct Client *h = nostore_holder(c);
 
   (void)st;   /* no store: no floor */
-  /* The other holder's memory only: the registering client's own was
-   * emptied at login, and the notes after the CLEAR put back what it set
-   * after it. */
+  /* The other holder's memory only: the registering client's own holds
+   * what it set after the CLEAR, which the notes after it apply. */
   if (h)
     prereg_clear_memory(h, NULL, each, each_arg);
 }
@@ -3212,10 +3211,9 @@ static void metadata_prereg_merge(struct Client *cptr, int path)
 
   /* The account's key budget as a SET after login would meet it: the
    * client's list is the account's rows here, the cap the one of what it
-   * registered as (logged in: an account's).  With no store the client's
-   * own list was emptied at login (metadata_load_account(), M8) and the
-   * notes put back what it set, already within the cap when it set it: no
-   * cap to apply again. */
+   * registered as (logged in: an account's).  With no store the list
+   * still holds what the client set (metadata_load_account() loads
+   * nothing), already within the cap: no cap to apply again. */
   md_prereg_merge(list, metadata_count_client(cptr),
                   store ? metadata_key_cap(metadata_holder_of(cptr)) : INT_MAX,
                   (size_t)max_value, store ? &store_ops : &nostore_ops, &c);
@@ -3398,18 +3396,16 @@ void metadata_load_account(struct Client *cptr, const char *account)
               (void *)cptr, account ? account : "(null)");
     return;
   }
-
-  /* Clear any existing in-memory metadata: the keys set before login are
-   * not the account's, store or no store (M8). */
-  free_entry_list(cli_metadata(cptr));
-  cli_metadata(cptr) = NULL;
-
   if (!metadata_lmdb_is_available()) {
     log_write(LS_DEBUG, L_DEBUG, 0,
               "metadata_load_account: LMDB not available for account '%s' (%C)",
               account, cptr);
     return;
   }
+
+  /* Clear any existing in-memory metadata */
+  free_entry_list(cli_metadata(cptr));
+  cli_metadata(cptr) = NULL;
 
   /* Load from LMDB */
   list = metadata_account_list(account);
