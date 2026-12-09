@@ -2781,11 +2781,11 @@ int metadata_key_clearable(const char *key)
   return key && !metadata_key_is_server_managed(key) && md_key_replicable(key);
 }
 
-/** The account's CLEAR floor: an internal key, never on the wire
- * (md_key_replicable() refuses '$'), never listed or lazily loaded (its
- * row is a clock-CF tombstone, no value row), purged with the tombstones
+/* The account's CLEAR floor (MD_KEY_CLEAR_FLOOR): an internal key, on the
+ * wire only through mdsync_floor_send() (md_key_replicable() refuses '$'),
+ * never listed or lazily loaded (its row is a clock-CF tombstone, no
+ * value row), purged with the tombstones
  * (metadata_account_purge_old_tombstones()). */
-#define MD_KEY_CLEAR_FLOOR "$cleared"
 
 /** See include/metadata.h. */
 int metadata_account_floor_get(const char *account, struct md_stamp *out)
@@ -2803,20 +2803,23 @@ int metadata_account_floor_get(const char *account, struct md_stamp *out)
 }
 
 /** See include/metadata.h. */
-void metadata_account_floor_raise(const char *account, const struct md_stamp *tc)
+int metadata_account_floor_raise(const char *account, const struct md_stamp *tc)
 {
   struct md_stamp floor;
   int have;
 
   if (!account || !tc || !metadata_lmdb_is_available())
-    return;
+    return 0;
   have = metadata_account_floor_get(account, &floor);
   if (!md_floor_raises(have ? &floor : NULL, tc))
-    return;
+    return 0;
   if (metadata_account_put_versioned(account, MD_KEY_CLEAR_FLOOR, NULL,
-                                     METADATA_VIS_PUBLIC, tc) < 0)
+                                     METADATA_VIS_PUBLIC, tc) < 0) {
     log_write(LS_SYSTEM, L_WARNING, 0,
               "metadata: could not record the CLEAR floor of %s", account);
+    return -1;
+  }
+  return 1;
 }
 
 /** The floor's life: the tombstones' (tombstone_lifetime(); 0: forever,
@@ -3072,8 +3075,10 @@ static void prereg_clear_keys(void *arg, const struct md_stamp *st,
   struct prereg_merge_ctx *c = arg;
 
   /* The floor first: a row older than the CLEAR that a peer answers the
-   * login's pull with (or bursts later) is taken as a tombstone at it. */
-  metadata_account_floor_raise(c->account, st);
+   * login's pull with (or bursts later) is taken as a tombstone at it;
+   * and the peers raise theirs (M4). */
+  if (metadata_account_floor_raise(c->account, st) == 1)
+    mdsync_floor_send(NULL, '=', c->account, st);
   metadata_account_clear_keys(c->account, each, each_arg);
   /* Then, on a revive only, what the ghost holds in memory with no row in
    * the store: its memory is the session's, as a CLEAR after registration
@@ -3713,17 +3718,32 @@ void metadata_free_entry_list(struct MetadataEntry *head)
 }
 
 /** See include/metadata.h. */
-void metadata_channel_floor_raise(struct Channel *chptr, const struct md_stamp *st)
+int metadata_channel_floor_raise(struct Channel *chptr, const struct md_stamp *st)
+{
+  struct MetadataEntry *e;
+  int raised = 0;
+
+  if (!chptr || !st)
+    return 0;
+  e = chan_dead_find(chptr, MD_KEY_CLEAR_FLOOR);
+  if (md_floor_raises(e ? &e->st : NULL, st)) {
+    chan_dead_put(chptr, MD_KEY_CLEAR_FLOOR, st);
+    raised = 1;
+  }
+  if (chan_stored(chptr) && metadata_account_floor_raise(chptr->chname, st) == 1)
+    raised = 1;
+  return raised;
+}
+
+/** See include/metadata.h. */
+int metadata_channel_floor_get(struct Channel *chptr, struct md_stamp *out)
 {
   struct MetadataEntry *e;
 
-  if (!chptr || !st)
-    return;
-  e = chan_dead_find(chptr, MD_KEY_CLEAR_FLOOR);
-  if (md_floor_raises(e ? &e->st : NULL, st))
-    chan_dead_put(chptr, MD_KEY_CLEAR_FLOOR, st);
-  if (chan_stored(chptr))
-    metadata_account_floor_raise(chptr->chname, st);
+  if (!chptr || !out || !(e = chan_dead_find(chptr, MD_KEY_CLEAR_FLOOR)))
+    return 0;
+  *out = e->st;
+  return 1;
 }
 
 /** See include/metadata.h. */

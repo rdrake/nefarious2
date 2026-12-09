@@ -1461,7 +1461,9 @@ static void metadata_clear_user(struct Client *sptr, const char *display_target,
   if (cli_user(target_client)->account[0] && metadata_lmdb_is_available()) {
     struct md_stamp tc = metadata_stamp_now();
 
-    metadata_account_floor_raise(cli_user(target_client)->account, &tc);
+    if (metadata_account_floor_raise(cli_user(target_client)->account,
+                                     &tc) == 1)
+      mdsync_floor_send(NULL, '=', cli_user(target_client)->account, &tc);
   }
 
   for (k = keys; k; k = k->next)
@@ -1578,8 +1580,8 @@ static int metadata_cmd_clear(struct Client *sptr, int parc, char *parv[])
       metadata_emit_channel_versioned(sptr, NULL, NULL, target_channel->chname,
                                       keys[i].key, &t);
     }
-    if (whole)
-      metadata_channel_floor_raise(target_channel, &st);
+    if (whole && metadata_channel_floor_raise(target_channel, &st))
+      mdsync_floor_send(NULL, '%', target_channel->chname, &st);
     if (keys)
       MyFree(keys);
   }
@@ -3032,6 +3034,32 @@ static int ms_metadata_pull_end(struct Client *cptr, struct Client *sptr,
   return 0;
 }
 
+/** A CLEAR floor row (M4): "=<acct> <stamp> $cleared D" or the '%' form.
+ * Raised and relayed by mdsync_floor_receive(), never merged as a key.
+ * @return 1 when @a wire_key names the floor (the line is done with),
+ * 0 for any other key. */
+static int md_floor_line(struct Client *cptr, struct Client *sptr,
+                         char sigil, const char *target,
+                         const char *stamp_text, const char *wire_key,
+                         const char *flags_tok)
+{
+  struct md_stamp st;
+
+  if (strcmp(wire_key, MD_KEY_CLEAR_FLOOR) != 0)
+    return 0;
+  if (!flags_tok || strcmp(flags_tok, "D") != 0
+      || md_stamp_parse(stamp_text, &st) < 0)
+    return 1;   /* a floor is a tombstone, nothing else */
+  if (md_stamp_ahead(&st, hlc_wall_clock_ms(), hlc_max_forward_ms())) {
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "ms_metadata: CLEAR floor for %s from %C reads too far "
+              "ahead of our clock — dropped, not relayed", target, sptr);
+    return 1;
+  }
+  mdsync_floor_receive(cptr, sptr, sigil, target, &st);
+  return 1;
+}
+
 /** MD =account: the W4 stamped account-metadata row (classify,
  * md_wire_key_valid, md_stamp_parse, the forward-clock-skew refusal,
  * chunk reassembly on the LINK's state, the limits rule every other
@@ -3086,6 +3114,10 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
    * than let the chunk identity (or a store row) carry a cut name that
    * is not an account (final review M2). */
   if (!account_name[0] || strlen(account_name) > ACCOUNTLEN)
+    return 0;
+
+  if (md_floor_line(cptr, sptr, '=', account_name, stamp_text, wire_key,
+                    flags_tok))
     return 0;
 
   if (!md_wire_key_valid(wire_key))
@@ -3267,6 +3299,8 @@ static int ms_metadata_channel_stamped(struct Client *cptr, struct Client *sptr,
    * ms_metadata_stamped()).  A channel's key is held in memory, so it
    * must fit METADATA_KEY_LEN. */
   if (strlen(chname) > CHANNELLEN)
+    return 0;
+  if (md_floor_line(cptr, sptr, '%', chname, stamp_text, wire_key, flags_tok))
     return 0;
   if (!md_wire_key_valid(wire_key) || strlen(wire_key) >= METADATA_KEY_LEN)
     return 0;

@@ -1802,6 +1802,7 @@ int bounce_umode_flag_synced(int flag) { never("bounce_umode_flag_synced"); }
 const char *get_visibility_str(struct MetadataEntry *entry) { never("get_visibility_str"); }
 void mdsync_on_attach(struct Client *cptr, const char *account) { never("mdsync_on_attach"); }
 void metadata_emit_versioned(struct Client *src, struct Client *one, struct Client *butone, const char *account, const char *key, const struct md_version *v) { never("metadata_emit_versioned"); }
+void mdsync_floor_send(struct Client *one, char sigil, const char *target, const struct md_stamp *st) { (void)one; (void)sigil; (void)target; (void)st; }
 void metadata_notify_subscribers_butone(const char *target, const char *key, const char *value, int visibility, struct Client *butone) { never("metadata_notify_subscribers_butone"); }
 void metadata_notify_subscribers_change(const char *target, const char *key, const char *value, int visibility, int old_visibility, struct Client *butone) { never("metadata_notify_subscribers_change"); }
 void send_batch_end(struct Client *to) { never("send_batch_end"); }

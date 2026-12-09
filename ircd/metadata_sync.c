@@ -632,8 +632,10 @@ static int mdsync_row_select_cb(const char *key, const struct md_version *v, voi
    * row; a key the wire validator refuses) stays here: never sent, and
    * it takes no place among the newest MDSYNC_MAX_ROWS (push-2 final
    * fix wave, M-2). */
-  if (!md_key_replicable(key))
-    return 0;
+  if (!md_key_replicable(key)
+      && !(v->tombstone && !strcmp(key, MD_KEY_CLEAR_FLOOR)
+           && feature_bool(FEAT_METADATA_SEND_CLEAR_FLOOR)))
+    return 0;   /* the floor goes too, once it is sent at all (M4) */
 
   if (a->count >= MDSYNC_MAX_ROWS && !a->capped) {
     /* Reached the first time a row arrives once the cap is already
@@ -1365,4 +1367,54 @@ void mdsync_on_pull_end(struct Client *link, unsigned long seq)
 
   st->eob_outstanding_seq = 0;
   mdsync_eob_send_next(link, st);
+}
+
+/* ------------------------------------------------------------------ */
+/* M4: a CLEAR's floor travels                                         */
+/* ------------------------------------------------------------------ */
+
+/** The floor row: a tombstone of MD_KEY_CLEAR_FLOOR at @a st. */
+static struct md_version mdsync_floor_row(const struct md_stamp *st)
+{
+  struct md_version t;
+
+  memset(&t, 0, sizeof(t));
+  t.st = *st;
+  t.tombstone = 1;
+  return t;
+}
+
+void mdsync_floor_send(struct Client *one, char sigil, const char *target,
+                       const struct md_stamp *st)
+{
+  struct md_version t;
+
+  if (!target || !st || !feature_bool(FEAT_METADATA_SEND_CLEAR_FLOOR))
+    return;
+  t = mdsync_floor_row(st);
+  md_emit_versioned(&me, one, NULL, sigil, target, MD_KEY_CLEAR_FLOOR, &t);
+}
+
+int mdsync_floor_receive(struct Client *cptr, struct Client *sptr,
+                         char sigil, const char *target,
+                         const struct md_stamp *st)
+{
+  struct md_version t;
+  int raised;
+
+  if (!cptr || !sptr || !target || !st)
+    return 0;
+  if (sigil == '=') {
+    raised = metadata_lmdb_is_available()
+             ? metadata_account_floor_raise(target, st) : 1;
+  } else {
+    struct Channel *chptr = FindChannel(target);
+
+    raised = chptr ? metadata_channel_floor_raise(chptr, st) : 1;
+  }
+  if (!raised)
+    return 0;   /* already here, so already relayed */
+  t = mdsync_floor_row(st);
+  md_emit_versioned(sptr, NULL, cptr, sigil, target, MD_KEY_CLEAR_FLOOR, &t);
+  return 1;
 }
