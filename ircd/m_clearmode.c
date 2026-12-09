@@ -151,6 +151,8 @@ do_clearmode(struct Client *cptr, struct Client *sptr, struct Channel *chptr,
   struct ModeBuf mbuf;
   struct Ban *link, *next;
   struct Membership *member;
+  char event_msgid[64] = "";
+  uint64_t event_ms = 0;
 
   /* Ok, so what are we supposed to get rid of? */
   for (; *control; control++) {
@@ -173,6 +175,19 @@ do_clearmode(struct Client *cptr, struct Client *sptr, struct Channel *chptr,
 	       (MODEBUF_DEST_CHANNEL | /* Send MODE to channel */
 		MODEBUF_DEST_OPMODE  | /* Treat it like an OPMODE */
 		MODEBUF_DEST_HACK4));  /* Generate a HACK(4) notice */
+
+  /* The event's msgid (H9), taken before anything can flush: the first
+   * MODE shown here and every hidden member's reveal JOIN take it
+   * (modebuf_event), and the relay below carries it, so every server
+   * shows and stores them under one msgid each (a server it reaches
+   * reveals and shows its first MODE under the line's msgid).  A line
+   * that came untagged -- from services or an older server -- gets its
+   * id here, and the relay carries that one on. */
+  if (feature_bool(FEAT_MSGID) && (!IsServer(cptr) || !cli_s2s_msgid(cptr)[0])) {
+    generate_msgid(event_msgid, sizeof(event_msgid));
+    event_ms = msgid_decode_time_ms(event_msgid);
+    modebuf_event(&mbuf, event_msgid, event_ms);
+  }
 
   modebuf_mode(&mbuf, MODE_DEL | (del_mode & chptr->mode.mode));
   modebuf_mode(&mbuf, MODE_DEL | (del_exmode & chptr->mode.exmode));
@@ -311,9 +326,13 @@ do_clearmode(struct Client *cptr, struct Client *sptr, struct Channel *chptr,
 	    chptr, control_buf);
 
   /* Then send it */
-  if (!IsLocalChannel(chptr->chname))
+  if (!IsLocalChannel(chptr->chname)) {
+    if (event_msgid[0] && event_ms)
+      sendcmdto_set_s2s_tags(event_ms, event_msgid);
+    sendcmdto_want_s2s_tags(1);   /* a relay passes the line's own on */
     sendcmdto_serv_butone(sptr, CMD_CLEARMODE, cptr, "%H %s", chptr,
 			  control_buf);
+  }
 
   return 0;
 }
