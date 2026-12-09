@@ -140,6 +140,23 @@ extern int hm_children_wanted(const struct HistoryMessage *rows,
                               int (*received)(uint64_t ms, void *ctx), void *ctx,
                               const char **ids, int max);
 
+/** hm_children_wanted for rows only peers held (H2): the non-context rows
+ * of @a peer that are not in @a local (hm_find_dup) and not already
+ * @a listed (asked in the first children request), each msgid once,
+ * oldest first and cut the same way.  A third store may hold children of
+ * these too, and the first ask could not name them because this server
+ * never had them.  Only rows the page's merge keeps: with @a limit > 0,
+ * the oldest (@a keep_oldest) or newest @a limit of every row, ours and
+ * the peers' (0: uncut, an AROUND page).
+ * @return how many ids were written (at most @a max). */
+extern int hm_peer_children_wanted(const struct HistoryMessage *peer,
+                                   const struct HistoryMessage *local,
+                                   int limit, int keep_oldest,
+                                   int (*listed)(const char *msgid, void *ctx),
+                                   void *lctx,
+                                   int (*received)(uint64_t ms, void *ctx),
+                                   void *rctx, const char **ids, int max);
+
 /** Pack ids[from..n) space-separated into @a out while the text stays
  * within @a room bytes (and fits @a outsz with its NUL).
  * @return how many were packed (0 when ids[from] alone does not fit). */

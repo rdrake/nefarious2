@@ -2882,6 +2882,7 @@ struct FedRequest {
   int k_decl_count;
   char (*k_ids)[HISTORY_MSGID_LEN];   /**< the msgids asked about, sorted (fed_k_listed) */
   int k_id_count;
+  int k_second;                       /**< the peers' rows were asked about (H2) */
   void (*completion_cb)(struct FedRequest *); /**< Custom completion (NULL = send_fed_response) */
   void *cb_data;                      /**< Custom data for completion callback */
   void (*cleanup_cb)(void *cb_data);  /**< Custom cleanup for cb_data (NULL = MyFree) */
@@ -2947,6 +2948,7 @@ static unsigned long fed_reqid_counter = 0;
 
 static int server_ad_index(struct Client *server);   /* below */
 static void fed_note_asked(struct FedRequest *req, struct Client *server, int k_leg);
+static int fed_ask_peer_children(struct FedRequest *req);
 
 /** Context for federated TARGETS query, stored in FedRequest.cb_data. */
 struct TargetsFedContext {
@@ -6328,6 +6330,17 @@ static void fed_timeout_callback(struct Event *ev)
 
   switch (ev_type(ev)) {
   case ET_EXPIRE:
+    /* Both legs in before the deadline: a store's departure settled the
+     * last E owed (chathistory_fed_store_gone moved the timer to now).
+     * The peers' rows' children are asked as at a last E (H2), within
+     * the request's own deadline; the timer stays. */
+    if (req->servers_pending <= 0 && req->k_pending <= 0
+        && req->start_time + feature_int(FEAT_CHATHISTORY_TIMEOUT) > CurrentTime
+        && fed_ask_peer_children(req) > 0) {
+      timer_chg(&req->timer, TT_ABSOLUTE,
+                req->start_time + feature_int(FEAT_CHATHISTORY_TIMEOUT));
+      break;
+    }
     /* Timer expired - complete with whatever we have.  Any responder
      * that never answered means the page is INCOMPLETE: mark it so the
      * merged completeness withholds @draft/chathistory-end instead of
@@ -6529,6 +6542,111 @@ static int send_children_request(struct Client *server, const char *dest_yxx,
     lines++;
   }
   return lines;
+}
+
+/** Ask every K-capable store (children_store) for the children of @a kids
+ * (CH Q K, W5 Task 14) on @a req's children leg, <reqid>K, and add them to
+ * the msgids its replies are checked against (fed_k_listed).  The lines'
+ * fixed part is measured once (every destination is two characters), the
+ * list in what is left of the 510 a P10 line may carry, 4 bytes spare
+ * (send_ch_response's margin).  An id that could not fit a line alone is
+ * dropped (none can: a msgid is at most 63 bytes, the room at least
+ * ~245).  @a kids is compacted in place.
+ * @return the stores asked. */
+static int fed_ask_children(struct FedRequest *req, const char **kids, int k_n)
+{
+  char kreqid[sizeof(req->reqid) + 1], fixed[BUFSIZE];
+  char token = req->ops_override ? 'F' : 'P';
+  size_t flen, room;
+  int si, j, kept = 0, asked = 0;
+
+  ircd_snprintf(0, kreqid, sizeof(kreqid), "%sK", req->reqid);
+  ircd_snprintf(0, fixed, sizeof(fixed), "Q %s K * %d %s AA * %c%s %x",
+                req->target, FED_CHILDREN_MAX, kreqid, token, req->client_yxx,
+                req->type_mask);
+  flen = strlen(fixed);
+  room = (6 /* "<YY> CH " */ + flen + 2 /* " :" */ + 4 < 510)
+         ? 510 - 6 - flen - 2 - 4 : 0;
+  for (j = 0; j < k_n; j++)
+    if (strlen(kids[j]) <= room)
+      kids[kept++] = kids[j];
+  k_n = kept;
+  if (k_n <= 0)
+    return 0;
+
+  for (si = 0; si < MAX_AD_SERVERS; si++) {
+    struct Client *server = children_store(si);
+    char dest_yxx[4];
+
+    if (!server)
+      continue;
+    inttobase64(dest_yxx, si, 2);
+    fed_children_lines += send_children_request(server, dest_yxx, req->target, kreqid,
+                                                 token, req->client_yxx,
+                                                 req->type_mask, kids, k_n, room);
+    fed_note_asked(req, server, 1);
+    fed_children_asked++;
+    asked++;
+  }
+
+  if (asked > 0) {
+    req->k_ids = MyRealloc(req->k_ids, (size_t)(req->k_id_count + k_n)
+                                       * sizeof(req->k_ids[0]));
+    for (j = 0; j < k_n; j++)
+      ircd_strncpy(req->k_ids[req->k_id_count + j], kids[j], sizeof(req->k_ids[0]));
+    req->k_id_count += k_n;
+    qsort(req->k_ids, (size_t)req->k_id_count, sizeof(req->k_ids[0]), fed_k_id_cmp);
+  }
+  return asked;
+}
+
+/** fed_k_listed as hm_peer_children_wanted's callback. */
+static int fed_k_listed_cb(const char *msgid, void *ctx)
+{
+  return fed_k_listed((const struct FedRequest *)ctx, msgid);
+}
+
+/** The second children request (H2): a row only a peer returned may have
+ * children on a third store, which the first request could not name (it
+ * asked about this store's own rows).  Once both legs are in, every
+ * K-capable store is asked about the peers' rows whose context range was
+ * not received here (hm_peer_children_wanted), on the same children leg:
+ * no store owes an E there now, so each E that comes is this round's.  A
+ * history page only (req->leg.derive), not one federated for its local
+ * rows' context alone (the peers' rows are not on it), and once.
+ * @return the stores asked (0: complete now). */
+static int fed_ask_peer_children(struct FedRequest *req)
+{
+  const char **kids;
+  int rows = 0, k_n, asked = 0;
+  struct HistoryMessage *m;
+
+  if (req->k_second || req->response_sent || !req->leg.derive || req->context_only
+      || !IsChannelName(req->target) || !feature_bool(FEAT_CHATHISTORY_FED_CHILDREN))
+    return 0;
+  req->k_second = 1;
+  for (m = req->leg.msgs; m; m = m->next)
+    rows++;
+  if (rows == 0)
+    return 0;
+  kids = (const char **)MyMalloc((size_t)rows * sizeof(*kids));
+  k_n = hm_peer_children_wanted(req->leg.msgs, req->local_msgs,
+                                req->around ? 0 : req->limit, req->keep_oldest,
+                                fed_k_listed_cb, req, fed_ctx_received, req->target,
+                                kids, rows);
+  if (k_n > 0)
+    asked = fed_ask_children(req, kids, k_n);
+  MyFree(kids);
+  return asked;
+}
+
+/** Both legs are in: ask about the peers' rows' children (once), else
+ * complete. */
+static void fed_legs_done(struct FedRequest *req)
+{
+  if (fed_ask_peer_children(req) > 0)
+    return;
+  complete_fed_request(req);
 }
 
 /** start_fed_query, and the bouncer catch-up's legs (W5 Push F, I-2)
@@ -6753,30 +6871,6 @@ static struct FedRequest *start_fed_query_ex(struct Client *sptr, const char *ta
     int si;
     unsigned int mask = req->type_mask;
     char token = ops_override ? 'F' : 'P';
-    char kreqid[sizeof(req->reqid) + 1] = "";
-    size_t room = 0;
-
-    /* The children request's lines: the fixed part measured once (every
-     * destination is two characters), the list in what is left of the 510
-     * a P10 line may carry, 4 bytes spare (send_ch_response's margin).  An
-     * id that could not fit a line alone is dropped (none can: a msgid is
-     * at most 63 bytes, the room at least ~245). */
-    if (k_n > 0) {
-      char fixed[BUFSIZE];
-      int j, kept = 0;
-      size_t flen;
-
-      ircd_snprintf(0, kreqid, sizeof(kreqid), "%sK", reqid);
-      ircd_snprintf(0, fixed, sizeof(fixed), "Q %s K * %d %s AA * %c%s %x",
-                    target, FED_CHILDREN_MAX, kreqid, token, req->client_yxx, mask);
-      flen = strlen(fixed);
-      room = (6 /* "<YY> CH " */ + flen + 2 /* " :" */ + 4 < 510)
-             ? 510 - 6 - flen - 2 - 4 : 0;
-      for (j = 0; j < k_n; j++)
-        if (strlen(kids[j]) <= room)
-          kids[kept++] = kids[j];
-      k_n = kept;
-    }
 
     for (si = 0; si < MAX_AD_SERVERS; si++) {
       struct Client *server = fed_store_at(si);
@@ -6810,30 +6904,14 @@ static struct FedRequest *start_fed_query_ex(struct Client *sptr, const char *ta
                       token, req->client_yxx, mask);
         fed_note_asked(req, server, 0);
       }
-
-      /* Then the children request (W5 Task 14), to every K-capable store
-       * whatever the page's retention filter (children_store).  On its own
-       * reply leg, <reqid>K. */
-      if (k_n > 0 && children_store(si) == server) {
-        fed_children_lines += send_children_request(server, dest_yxx, target, kreqid,
-                                                     token, req->client_yxx, mask,
-                                                     kids, k_n, room);
-        fed_note_asked(req, server, 1);
-        fed_children_asked++;
-      }
     }
   }
 
-  /* The msgids asked about, kept to check each child's parent against
-   * (fed_k_listed; fix round 1). */
-  if (req->k_pending > 0 && k_n > 0) {
-    int j;
-    req->k_ids = MyMalloc((size_t)k_n * sizeof(req->k_ids[0]));
-    for (j = 0; j < k_n; j++)
-      ircd_strncpy(req->k_ids[j], kids[j], sizeof(req->k_ids[0]));
-    qsort(req->k_ids, (size_t)k_n, sizeof(req->k_ids[0]), fed_k_id_cmp);
-    req->k_id_count = k_n;
-  }
+  /* Then the children request (W5 Task 14), to every K-capable store
+   * whatever the page's retention filter.  On its own reply leg,
+   * <reqid>K. */
+  if (k_n > 0)
+    fed_ask_children(req, kids, k_n);
   if (kids)
     MyFree(kids);
 
@@ -7341,6 +7419,7 @@ static void autoreplay_next_channel(struct AutoReplayContext *ctx)
     req->local_msgs = NULL;
     req->local_count = 0;
     req->leg.derive = 1;   /* a page: F-3's fallback may apply */
+    req->type_mask = ctx->type_mask;   /* as its CH Q (and a children ask) */
     req->start_time = CurrentTime;
     req->limit = ctx->limit;
     req->ops_override = 0;
@@ -9578,7 +9657,7 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
                (kflags & CH_E_TRUNCATED) ? " truncated" : ""));
       req->k_pending--;
       if (req->servers_pending <= 0 && req->k_pending <= 0)
-        complete_fed_request(req);
+        fed_legs_done(req);
       return 0;
     }
 
@@ -9602,9 +9681,8 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
 
     /* If all servers have responded -- on both legs: a children request
      * (W5 Task 14) may still be out -- complete the request */
-    if (req->servers_pending <= 0 && req->k_pending <= 0) {
-      complete_fed_request(req);
-    }
+    if (req->servers_pending <= 0 && req->k_pending <= 0)
+      fed_legs_done(req);
   }
   else if (strcmp(subcmd, "A") == 0) {
     /* Advertisement: A <subtype> [params...]
