@@ -6275,13 +6275,10 @@ joinbuf_join(struct JoinBuf *jbuf, struct Channel *chan, unsigned int flags)
           sendcmdto_one_event(jbuf->jb_source, CMD_JOIN, to, 0, ":%H", chan);
       }
 
-#ifdef USE_ROCKSDB
-      /* Store DELJOINS JOIN event in history (receiver-side) */
-      if (MyUser(jbuf->jb_source))
-        store_channel_event(jbuf->jb_source, chan, "", HISTORY_JOIN, join_msgid,
-                            memb ? (uint64_t)memb->join_tv.tv_sec * 1000
-                                   + memb->join_tv.tv_usec / 1000 : 0);
-#endif
+      /* Not stored: the channel never saw this JOIN, and its PART is not
+       * stored either.  The JOIN that reveals the member is, on every
+       * server under one msgid (RevealDelayedJoin); a row here too was a
+       * second JOIN that no other store had (H9). */
     }
 
     /* Clear msgid override after all JOIN sends */

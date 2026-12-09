@@ -692,6 +692,8 @@ extern void del_invite(struct Client *cptr, struct Channel *chptr);
 extern void list_set_default(void); /* this belongs elsewhere! */
 
 extern void RevealDelayedJoinIfNeeded(struct Client *sptr, struct Channel *chptr);
+extern int channel_show_netrider_kick(struct Channel *chptr, struct Membership *member,
+                                      struct Client *victim);
 /* @a event_msgid: the msgid of the event that shows the member, when the
  * caller has minted it already; NULL for the line's own or the one the
  * event is about to mint (see channel.c). */

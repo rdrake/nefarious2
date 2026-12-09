@@ -151,6 +151,8 @@ do_clearmode(struct Client *cptr, struct Client *sptr, struct Channel *chptr,
   struct ModeBuf mbuf;
   struct Ban *link, *next;
   struct Membership *member;
+  char event_msgid[64] = "";
+  uint64_t event_ms = 0;
 
   /* Ok, so what are we supposed to get rid of? */
   for (; *control; control++) {
@@ -288,6 +290,18 @@ do_clearmode(struct Client *cptr, struct Client *sptr, struct Channel *chptr,
       if (!IsMemberAlias(member) && IsAccount(member->user))
         bounce_sync_alias_chanmodes(chptr, member->user);
 
+  /* The event's msgid, where the CLEARMODE starts (H9): the MODE shown
+   * here and every hidden member's reveal JOIN take it (the reveal names
+   * its JOIN after the id taken ahead, and the MODE's mint gets that id),
+   * and the relay below carries it, so every server shows and stores them
+   * under one msgid each (a server reveals and shows the MODE under the
+   * line's msgid).  One relayed untagged -- an older origin -- mints its
+   * own, as before. */
+  if (!IsServer(cptr) && feature_bool(FEAT_MSGID)) {
+    ircd_strncpy(event_msgid, generate_msgid_ahead(), sizeof(event_msgid));
+    event_ms = msgid_decode_time_ms(event_msgid);
+  }
+
   /* And flush the modes to the channel */
   modebuf_flush(&mbuf);
 
@@ -311,9 +325,13 @@ do_clearmode(struct Client *cptr, struct Client *sptr, struct Channel *chptr,
 	    chptr, control_buf);
 
   /* Then send it */
-  if (!IsLocalChannel(chptr->chname))
+  if (!IsLocalChannel(chptr->chname)) {
+    if (event_msgid[0] && event_ms)
+      sendcmdto_set_s2s_tags(event_ms, event_msgid);
+    sendcmdto_want_s2s_tags(1);   /* a relay passes the line's own on */
     sendcmdto_serv_butone(sptr, CMD_CLEARMODE, cptr, "%H %s", chptr,
 			  control_buf);
+  }
 
   return 0;
 }
