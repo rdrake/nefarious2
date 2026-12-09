@@ -2860,6 +2860,12 @@ struct FedRequest {
                                        *   requester with no account (a responder
                                        *   filters only by account presence) */
   unsigned char e_seen[MAX_AD_SERVERS / 8]; /**< responders whose CH E arrived (dup guard) */
+  /** The stores this request asked, on the page leg and on the children
+   * leg (fed_note_asked, set as each CH Q goes out).  A store that leaves
+   * before its E is counted off at once (chathistory_fed_store_gone), not
+   * at the timeout (H6). */
+  unsigned char asked[MAX_AD_SERVERS / 8];
+  unsigned char k_asked[MAX_AD_SERVERS / 8];
   /* The children request (CH Q K, W5 Task 14): its own reply leg, under
    * <reqid>K (find_fed_request_leg).  Its replies never touch fed_count,
    * fed_truncated, cut, partial or ctx_pairs: a context gap is never
@@ -2936,6 +2942,7 @@ static unsigned long fed_reqid_counter = 0;
 #define CH_T_MAX_ROWS 500
 
 static int server_ad_index(struct Client *server);   /* below */
+static void fed_note_asked(struct FedRequest *req, struct Client *server, int k_leg);
 
 /** Context for federated TARGETS query, stored in FedRequest.cb_data. */
 struct TargetsFedContext {
@@ -3481,6 +3488,7 @@ static struct FedRequest *start_fed_targets_query(
        * (parv[11]; a middle hop re-emits it, older responders ignore it). */
       sendcmdto_one(&me, CMD_CHATHISTORY, server, "Q * T %s %d %s %s * P%s 0 %s",
                     s2s_ref, limit, reqid, dest_yxx, req->client_yxx, idtok);
+      fed_note_asked(req, server, 0);
     }
   }
 
@@ -4337,6 +4345,74 @@ static int server_ad_index(struct Client *server)
   return base64toint(cli_yxx(server));
 }
 
+/** Put the store at @a si (server_ad_index) in a request's @a set
+ * (asked, k_asked, e_seen, k_e_seen).
+ * @return 0 when it was already there, else 1 (an index out of range is
+ *   never there: such a store is not tracked). */
+static int fed_mark(unsigned char *set, int si)
+{
+  unsigned char bit;
+
+  if (si < 0 || si >= MAX_AD_SERVERS)
+    return 1;
+  bit = (unsigned char)(1u << (si & 7));
+  if (set[si >> 3] & bit)
+    return 0;
+  set[si >> 3] |= bit;
+  return 1;
+}
+
+/** Is the store at @a si in @a set? */
+static int fed_has(const unsigned char *set, int si)
+{
+  return si >= 0 && si < MAX_AD_SERVERS && (set[si >> 3] & (1u << (si & 7)));
+}
+
+/** @a req asked @a server (on the children leg when @a k_leg): called as
+ * each CH Q goes out, so the store's departure can count it off. */
+static void fed_note_asked(struct FedRequest *req, struct Client *server, int k_leg)
+{
+  fed_mark(k_leg ? req->k_asked : req->asked, server_ad_index(server));
+}
+
+/** The server @a server has left (its SQUIT, or that of a server on the
+ * path to it).  Every request that asked it and has not had its CH E
+ * counts it off now, on each leg, as its E would have: a page leg it
+ * never answered cuts the page (partial; not timed_out -- the requester
+ * did not wait for it, so a bouncer catch-up's DM federation goes on),
+ * a children leg costs context only (counted unanswered).  A request
+ * left with nothing to wait for completes from its own timer, moved to
+ * expire now: completion sends to clients, and this runs inside the
+ * server's exit.  Without this a request waited CHATHISTORY_TIMEOUT for
+ * a store that was gone (H6). */
+static void chathistory_fed_store_gone(struct Client *server)
+{
+  int si = server_ad_index(server);
+  int i;
+
+  for (i = 0; i < MAX_FED_REQUESTS; i++) {
+    struct FedRequest *req = fed_requests[i];
+    int changed = 0;
+
+    if (!req || req->response_sent)
+      continue;
+    if (fed_has(req->asked, si) && fed_mark(req->e_seen, si)) {
+      req->servers_pending--;
+      req->fed_truncated = 1;
+      req->cut = 1;
+      changed = 1;
+    }
+    if (fed_has(req->k_asked, si) && fed_mark(req->k_e_seen, si)) {
+      req->k_pending--;
+      fed_children_unanswered++;
+      changed = 1;
+    }
+    if (changed && req->servers_pending <= 0 && req->k_pending <= 0
+        && req->timer_active)
+      timer_chg(&req->timer, TT_ABSOLUTE, CurrentTime);
+  }
+}
+
 /** Find or create advertisement entry for a server.
  * @param[in] server Server client.
  * @return Pointer to ChathistoryAd or NULL on failure.
@@ -4453,6 +4529,7 @@ void clear_server_ad(struct Client *server)
   int i;
   if (idx < 0)
     return;
+  chathistory_fed_store_gone(server);   /* requests waiting on it: not any more */
   if (server_ads[idx] && server_ads[idx]->has_advertisement
       && server_ads[idx]->is_storage_server)
     absence_open(idx);   /* a known store is going away: remember it */
@@ -5458,6 +5535,7 @@ static struct FedRequest *start_redact_catchup(const char *store_yxx, uint64_t s
   req->timer_active = 1;
   sendcmdto_one(&me, CMD_CHATHISTORY, server, "Q * D %llu %d %s %s",
                 (unsigned long long)since_ms, req->limit, reqid, store_yxx);
+  fed_note_asked(req, server, 0);
   Debug((DEBUG_DEBUG, "REDACT catch-up: asked %s since %llu (round %d)",
          store_yxx, (unsigned long long)since_ms, round));
   return req;
@@ -6738,6 +6816,7 @@ static struct FedRequest *start_fed_query_ex(struct Client *sptr, const char *ta
                       target, s2s_subcmd, s2s_ref, limit, reqid, dest_yxx,
                       s2s_ref2[0] ? s2s_ref2 : "*",
                       token, req->client_yxx, mask);
+        fed_note_asked(req, server, 0);
         pages_sent++;
       }
 
@@ -6748,6 +6827,7 @@ static struct FedRequest *start_fed_query_ex(struct Client *sptr, const char *ta
         fed_children_lines += send_children_request(server, dest_yxx, target, kreqid,
                                                      token, req->client_yxx, mask,
                                                      kids, k_n, room);
+        fed_note_asked(req, server, 1);
         req->k_pending++;
         fed_children_asked++;
       }
@@ -7166,6 +7246,7 @@ int start_redact_fed_query(struct Client *sptr, struct Channel *chptr,
 
     sendcmdto_one(&me, CMD_CHATHISTORY, server, "Q %s X %s 1 %s",
                   target, s2s_ref, reqid);
+    fed_note_asked(req, server, 0);
   }
 
   return 0;
@@ -7314,6 +7395,7 @@ static void autoreplay_next_channel(struct AutoReplayContext *ctx)
                       channame, ctx->timestamp[0] ? ctx->timestamp : "*",
                       ctx->limit, reqid, dest_yxx, ctx->client_yxx,
                       ctx->type_mask);
+        fed_note_asked(req, server, 0);
       }
     }
 
@@ -8364,6 +8446,7 @@ static struct FedRequest *start_fed_search(struct Client *sptr, const char *targ
                   target, before_unix, limit, reqid, dest_yxx,
                   after_unix && after_unix[0] ? after_unix : "*",
                   req->client_yxx, requester_type_mask(sptr), sel);
+    fed_note_asked(req, server, 0);
   }
   return req;
 }
@@ -9501,12 +9584,8 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
      * row, and that is not partial (user decision 2026-11-08 15:08). */
     if (k_leg) {
       unsigned int kflags = ch_e_flags((parc > 4 && parv[4]) ? parv[4] : NULL);
-      int si = server_ad_index(sptr);
-      if (si >= 0 && si < MAX_AD_SERVERS) {
-        if (req->k_e_seen[si >> 3] & (1u << (si & 7)))
-          return 0;
-        req->k_e_seen[si >> 3] |= (unsigned char)(1u << (si & 7));
-      }
+      if (!fed_mark(req->k_e_seen, server_ad_index(sptr)))
+        return 0;   /* a duplicate, or the store was counted off as it left */
       if (kflags)
         Debug((DEBUG_DEBUG, "CH E %s from %s: children leg %s%s", reqid, cli_name(sptr),
                (kflags & CH_E_UNANSWERED) ? "unanswered" : "",
@@ -9536,14 +9615,8 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
     /* Decrement pending count -- once per responder: a duplicate CH E
      * from one server completed the request without the others' rows
      * (audit 2026-09-06 #14). */
-    {
-      int si = server_ad_index(sptr);
-      if (si >= 0 && si < MAX_AD_SERVERS) {
-        if (req->e_seen[si >> 3] & (1u << (si & 7)))
-          return 0;
-        req->e_seen[si >> 3] |= (unsigned char)(1u << (si & 7));
-      }
-    }
+    if (!fed_mark(req->e_seen, server_ad_index(sptr)))
+      return 0;   /* a duplicate, or the store was counted off as it left */
     req->servers_pending--;
 
     /* If all servers have responded -- on both legs: a children request

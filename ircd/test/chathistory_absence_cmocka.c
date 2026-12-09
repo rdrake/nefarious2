@@ -18,6 +18,15 @@
  *  - a closed absence is left to its own age-out (the store's floor),
  *    however old.
  *
+ * And the federated requests waiting on a store that leaves (H6): every
+ * store a CH Q went to is recorded per leg (fed_note_asked); at its
+ * departure (chathistory_fed_store_gone, from clear_server_ad) a request
+ * that asked it and has not had its E counts it off -- the page cut
+ * (partial, not timed out), the children leg counted unanswered -- and
+ * one left with nothing to wait for completes from its own timer, moved
+ * to expire now, not inside the exit.  A late E from it is a duplicate
+ * (fed_mark, the E handler's guard).
+ *
  * m_chathistory.c is included, compiled with -ffunction-sections and
  * linked with --gc-sections (as chathistory_search_job_cmocka does), so
  * the program keeps only what the table and the partial decision reach;
@@ -48,6 +57,30 @@
 time_t CurrentTime;
 int log_inassert;
 struct Client me;
+
+static struct Client store_x, store_y, store_z;   /* CD, EF, GH */
+
+unsigned int base64toint(const char *s)
+{
+  static const char b64[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789[]";
+  unsigned int v = 0;
+
+  for (; *s; s++)
+    v = v * 64 + (unsigned int)(strchr(b64, *s) - b64);
+  return v;
+}
+
+static int chg_calls;             /**< timer_chg() on a request's timer */
+static enum TimerType chg_type;
+static time_t chg_value;
+
+void timer_chg(struct Timer *t, enum TimerType type, time_t value)
+{
+  chg_calls++;
+  chg_type = type;
+  chg_value = value;
+}
 
 static int stale_after;           /**< STALE_AFTER */
 static int peer_missing;          /**< history_recv_peer_missing() */
@@ -254,6 +287,119 @@ static void only_the_forgotten_absence_goes(void **state)
   assert_false(store_away_now());
 }
 
+/* ---- a store that leaves while asked (H6) ---- */
+
+static struct FedRequest *req;
+
+static void server_is(struct Client *c, const char *yxx)
+{
+  memset(c, 0, sizeof(*c));
+  cli_status(c) = STAT_SERVER;
+  strcpy(cli_yxx(c), yxx);
+}
+
+/** A request that asked X and Y on the page leg and X on the children
+ * leg, its timer running. */
+static int req_setup(void **state)
+{
+  setup(state);
+  server_is(&store_x, "CD");
+  server_is(&store_y, "EF");
+  server_is(&store_z, "GH");
+  chg_calls = 0;
+  fed_children_unanswered = 0;
+  req = MyCalloc(1, sizeof(*req));
+  req->timer_active = 1;
+  fed_requests[0] = req;
+  fed_note_asked(req, &store_x, 0);
+  fed_note_asked(req, &store_y, 0);
+  req->servers_pending = 2;
+  fed_note_asked(req, &store_x, 1);
+  req->k_pending = 1;
+  return 0;
+}
+
+static int req_teardown(void **state)
+{
+  fed_requests[0] = NULL;
+  MyFree(req);
+  return teardown(state);
+}
+
+/** X's E as the E handler counts it, on the page or children leg. */
+static void e_from(struct Client *store, int k)
+{
+  if (!fed_mark(k ? req->k_e_seen : req->e_seen, server_ad_index(store)))
+    return;
+  if (k)
+    req->k_pending--;
+  else
+    req->servers_pending--;
+}
+
+/** X answers both legs, then Y leaves: the page is cut, not timed out,
+ * and completes now -- from its timer, not inside the exit. */
+static void the_last_asked_store_leaving_completes_the_page(void **state)
+{
+  e_from(&store_x, 0);
+  e_from(&store_x, 1);
+  chathistory_fed_store_gone(&store_y);
+  assert_int_equal(req->servers_pending, 0);
+  assert_true(req->cut);
+  assert_false(req->timed_out);
+  assert_int_equal(chg_calls, 1);
+  assert_int_equal(chg_type, TT_ABSOLUTE);
+  assert_int_equal(chg_value, CurrentTime);
+}
+
+/** A store leaving while another is still out: counted off and the page
+ * cut, but the request waits on for the rest. */
+static void a_store_leaving_while_others_are_out_is_counted_off(void **state)
+{
+  chathistory_fed_store_gone(&store_y);
+  assert_int_equal(req->servers_pending, 1);
+  assert_int_equal(req->k_pending, 1);
+  assert_true(req->cut);
+  assert_int_equal(chg_calls, 0);
+}
+
+/** X answers its page, then leaves before its children E: context only,
+ * counted unanswered, the page not cut for it. */
+static void a_children_leg_store_leaving_costs_context_only(void **state)
+{
+  e_from(&store_x, 0);
+  e_from(&store_y, 0);
+  chathistory_fed_store_gone(&store_x);
+  assert_int_equal(req->k_pending, 0);
+  assert_int_equal(fed_children_unanswered, 1);
+  assert_false(req->cut);
+  assert_int_equal(chg_calls, 1);
+}
+
+/** A store not asked, or one that already answered, changes nothing;
+ * nor does any store for a request already answered. */
+static void a_store_not_waited_for_changes_nothing(void **state)
+{
+  chathistory_fed_store_gone(&store_z);
+  e_from(&store_y, 0);
+  chathistory_fed_store_gone(&store_y);
+  assert_int_equal(req->servers_pending, 1);
+  assert_false(req->cut);
+  req->response_sent = 1;
+  chathistory_fed_store_gone(&store_x);
+  assert_int_equal(req->servers_pending, 1);
+  assert_int_equal(req->k_pending, 1);
+  assert_int_equal(chg_calls, 0);
+}
+
+/** A late E from a store counted off as it left is a duplicate. */
+static void a_late_e_from_a_gone_store_is_not_counted_again(void **state)
+{
+  chathistory_fed_store_gone(&store_y);
+  e_from(&store_y, 0);
+  assert_int_equal(req->servers_pending, 1);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -265,6 +411,11 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_closed_absence_keeps_its_own_rule, setup, teardown),
     cmocka_unit_test_setup_teardown(a_new_absence_after_a_forgotten_one_starts_now, setup, teardown),
     cmocka_unit_test_setup_teardown(only_the_forgotten_absence_goes, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_last_asked_store_leaving_completes_the_page, req_setup, req_teardown),
+    cmocka_unit_test_setup_teardown(a_store_leaving_while_others_are_out_is_counted_off, req_setup, req_teardown),
+    cmocka_unit_test_setup_teardown(a_children_leg_store_leaving_costs_context_only, req_setup, req_teardown),
+    cmocka_unit_test_setup_teardown(a_store_not_waited_for_changes_nothing, req_setup, req_teardown),
+    cmocka_unit_test_setup_teardown(a_late_e_from_a_gone_store_is_not_counted_again, req_setup, req_teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
