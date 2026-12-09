@@ -176,11 +176,21 @@ int md_stamp_ahead(const struct md_stamp *s, uint64_t now_ms,
 {
   uint64_t diff;
 
-  if (!s || s->ms <= now_ms)
-    return 0;
+  if (!s || s->ms <= now_ms || !max_forward_ms)
+    return 0;   /* 0: unbounded, as the HLC reads it */
 
   diff = s->ms - now_ms;
   return diff > max_forward_ms ? 1 : 0;
+}
+
+int md_row_from_future(const struct md_stamp *s, uint64_t wall_ms,
+                       uint64_t hlc_ms, uint64_t max_forward_ms)
+{
+  uint64_t now = hlc_ms > wall_ms ? hlc_ms : wall_ms;
+
+  if (max_forward_ms > UINT64_MAX / 2)
+    max_forward_ms = UINT64_MAX / 2;
+  return md_stamp_ahead(s, now, 2 * max_forward_ms);
 }
 
 /* ------------------------------------------------------------------ */
