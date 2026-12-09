@@ -245,33 +245,12 @@ int ms_end_of_burst(struct Client* cptr, struct Client* sptr, int parc, char* pa
      * IsIRCv3Aware inside. */
     sasl_webhook_link_catchup(sptr);
 
-    /* Advertise chathistory storage capability (CH A S) to newly linked server.
-     * Only advertise if we have CHATHISTORY_STORE enabled - this indicates we
-     * actually store messages locally, not just handle queries.
-     * The retention value tells the remote server how far back our history
-     * really goes: the configured retention, or less once oldest-overall
-     * eviction left a coverage floor inside it (later changes go out as
-     * CH A R, chathistory_coverage_changed).  A trailing K says we answer
-     * CH Q K, the children request (W5 Task 14), unless the operator turned
-     * CHATHISTORY_FED_CHILDREN off: peers that see it ask us for the
-     * context children of their pages' rows; an older peer ignores it.
-     *
-     * Gate on IsIRCv3Aware(sptr) — legacy peers (X3, vanilla ircu) don't
-     * implement the CH token and log "PARSE ERROR" on receipt. */
-    if (feature_bool(FEAT_CHATHISTORY_STORE) && IsIRCv3Aware(sptr)) {
-      int retention = history_coverage_days();
-      sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "A S %d%s", retention,
-                    feature_bool(FEAT_CHATHISTORY_FED_CHILDREN) ? " K" : "");
-
-      /* Layer 1: Also send channel advertisements (CH A F) */
-      send_channel_advertisements(sptr);
-    }
-    /* Re-advertise storage servers already known to us so the new peer
-     * can federate to the whole network, not just its own subtree
-     * (audit 2026-09-06 #21).  Independent of OUR storage: the relay-only
-     * hub is exactly the topology that needs it (re-review R11). */
-    if (IsIRCv3Aware(sptr))
-      chathistory_reflood_ads(sptr);
+    /* The storage ads, ours and every one known here, go once both bursts
+     * are done (chathistory_link_ready): now when our burst to the link
+     * was not gated, else at the gate's release (server_release_burst_gate)
+     * -- the CH A S and CH A R relayed to it meanwhile were dropped. */
+    if (IsIRCv3Aware(sptr) && !was_gated)
+      chathistory_link_ready(sptr);
   }
 
   /* The services server linking can change what CAP LS says of sasl
