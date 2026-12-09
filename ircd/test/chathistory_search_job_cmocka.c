@@ -1002,6 +1002,7 @@ int history_query_around(const char *p0, enum HistoryRefType p1, const char *p2,
 }
 
 int history_attach_context(const char *p0, struct HistoryMessage *p1) { return 0; }
+int history_attach_context_max(const char *p0, struct HistoryMessage *p1, int p2, int p3) { return 0; }
 
 /** CH Q <target> <sub> <ref> <limit> <reqid> <dest> * * 0, as
  * start_fed_query() sends a page query, addressed to this server. */
