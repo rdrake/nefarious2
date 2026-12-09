@@ -572,6 +572,45 @@ static void test_children_wanted_cuts_at_newest_unreceived(void **s)
   history_free_messages(m);
 }
 
+/* H2: the second children request.  The page's peer-only rows -- not
+ * context, not a local row, not asked about already, each msgid once --
+ * in time order whatever order they came in, cut by the same rule. */
+static int listed_x(const char *msgid, void *ctx)
+{
+  (void)ctx;
+  return strcmp(msgid, "x") == 0;
+}
+
+static void test_peer_children_wanted(void **s)
+{
+  /* peers' rows as they came: q(3.0) p(1.0) [ctx k] x(0.5, asked) l(2.0,
+   * local) p again (another store's copy) r(5.0) */
+  struct HistoryMessage *peer = chain(7, row("q", "3.000", ""), row("p", "1.000", ""),
+                                      row("k", "1.500", ""), row("x", "0.500", ""),
+                                      row("l", "2.000", ""), row("p", "1.000", ""),
+                                      row("r", "5.000", ""));
+  struct HistoryMessage *local = row("l", "2.000", "");
+  const char *out[8] = { NULL };
+
+  (void)s;
+  peer->next->next->is_context = 1;
+  received_calls = 0;
+  received_always = -1;
+  received_from = 4000;                 /* rejects [p..q], passes [r, now] */
+  assert_int_equal(hm_peer_children_wanted(peer, local, listed_x, NULL,
+                                           fake_received, NULL, out, 8), 2);
+  assert_string_equal(out[0], "p");
+  assert_string_equal(out[1], "q");
+  assert_null(out[2]);
+  received_always = 1;
+  assert_int_equal(hm_peer_children_wanted(peer, local, listed_x, NULL,
+                                           fake_received, NULL, out, 8), 0);
+  assert_int_equal(hm_peer_children_wanted(NULL, local, listed_x, NULL,
+                                           fake_received, NULL, out, 8), 0);
+  history_free_messages(peer);
+  history_free_messages(local);
+}
+
 /* Every row's context range was received: nothing to ask.  The oldest
  * row passing settles it: one call. */
 static void test_children_wanted_all_received(void **s)
@@ -1045,7 +1084,7 @@ static void test_leg_drops_out_of_range_type(void **s)
   for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
     m = row("X", "1.000", "");
     m->type = (enum HistoryMessageType)bad[i];
-    assert_int_equal(hm_leg_add(&leg, m, "AA", NULL, 500, 500), HM_DROP_INVALID);
+    assert_int_equal(hm_leg_add(&leg, m, NULL, 500, 500), HM_DROP_INVALID);
     assert_null(leg.msgs);
     assert_int_equal(leg.rows, 0);
     assert_int_equal(leg.ctx, 0);
@@ -1055,7 +1094,7 @@ static void test_leg_drops_out_of_range_type(void **s)
     assert_false(history_type_wanted(0xffffffffu, bad[i]));
   }
   /* a known type still goes in, and passes the masks that name it */
-  assert_int_equal(hm_leg_add(&leg, row("P", "1.000", ""), "AA", NULL, 500, 500), HM_ADMIT_ROW);
+  assert_int_equal(hm_leg_add(&leg, row("P", "1.000", ""), NULL, 500, 500), HM_ADMIT_ROW);
   assert_true(history_type_wanted(0, HISTORY_PRIVMSG));
   assert_true(history_type_wanted(1u << HISTORY_PRIVMSG, HISTORY_PRIVMSG));
   assert_false(history_type_wanted(1u << HISTORY_NOTICE, HISTORY_PRIVMSG));
@@ -1074,12 +1113,12 @@ static void test_leg_decl_remove_on_match(void **s)
 
   (void)s;
   memset(&leg, 0, sizeof(leg));
-  assert_int_equal(hm_leg_add(&leg, row("P", "1.000", ""), "AA", NULL, 500, 500), HM_ADMIT_ROW);
+  assert_int_equal(hm_leg_add(&leg, row("P", "1.000", ""), NULL, 500, 500), HM_ADMIT_ROW);
   for (i = 0; i < 70; i++) {
     snprintf(id, sizeof id, "c%02d", i);
-    hm_leg_declare(&leg, "P", id, "+draft/react=x;+reply=P", "AA");
+    hm_leg_declare(&leg, "P", id, "+draft/react=x;+reply=P", 500);
     assert_int_equal(leg.ndecl, 1);
-    assert_int_equal(hm_leg_add(&leg, bare_tag(id, "9.000"), "AA", NULL, 500, 500), HM_ADMIT_CONTEXT);
+    assert_int_equal(hm_leg_add(&leg, bare_tag(id, "9.000"), NULL, 500, 500), HM_ADMIT_CONTEXT);
     assert_int_equal(leg.ndecl, 0);
   }
   assert_int_equal(leg.decl_lost, 0);
@@ -1106,22 +1145,22 @@ static void test_leg_fallback_flag(void **s)
   (void)s;
   memset(&leg, 0, sizeof(leg));
   leg.derive = 1;
-  hm_leg_add(&leg, row("A", "1.000", ""), "AA", NULL, 500, 500);
-  assert_int_equal(hm_leg_add(&leg, reaction("rin", "2.000", "A"), "AA", NULL, 500, 500), HM_ADMIT_ROW);
+  hm_leg_add(&leg, row("A", "1.000", ""), NULL, 500, 500);
+  assert_int_equal(hm_leg_add(&leg, reaction("rin", "2.000", "A"), NULL, 500, 500), HM_ADMIT_ROW);
   late = reaction("rlate", "3.000", "B");          /* its parent comes later */
-  assert_int_equal(hm_leg_add(&leg, late, "AA", NULL, 500, 500), HM_ADMIT_ROW);
+  assert_int_equal(hm_leg_add(&leg, late, NULL, 500, 500), HM_ADMIT_ROW);
   assert_int_equal(hm_leg_derive(&leg, NULL, &ctx), 0);   /* nothing lost: no derivation */
   for (i = 0; i < HM_DECL_MAX; i++) {
     snprintf(id, sizeof id, "d%02d", i);
-    hm_leg_declare(&leg, "A", id, "", "AA");
+    hm_leg_declare(&leg, "A", id, "", 500);
   }
   assert_int_equal(leg.decl_lost, 0);
-  hm_leg_declare(&leg, "A", "dlost", "", "AA");
+  hm_leg_declare(&leg, "A", "dlost", "", 500);
   assert_int_equal(leg.decl_lost, 1);
   assert_int_equal(leg.ndecl, HM_DECL_MAX);
-  assert_int_equal(hm_leg_add(&leg, reaction("rlost", "4.000", "A"), "AA", NULL, 500, 500),
+  assert_int_equal(hm_leg_add(&leg, reaction("rlost", "4.000", "A"), NULL, 500, 500),
                    HM_ADMIT_CONTEXT);
-  hm_leg_add(&leg, row("B", "1.500", ""), "AA", NULL, 500, 500);
+  hm_leg_add(&leg, row("B", "1.500", ""), NULL, 500, 500);
   assert_int_equal(leg.rows, 4);                   /* A rin rlate B */
   assert_int_equal(hm_leg_derive(&leg, NULL, &ctx), 2);   /* rin and rlate */
   assert_string_equal(ids(ctx), "rin rlate");
@@ -1130,15 +1169,15 @@ static void test_leg_fallback_flag(void **s)
   hm_leg_free(&leg);
 
   memset(&leg, 0, sizeof(leg));                    /* derive 0: not a page */
-  hm_leg_add(&leg, row("A", "1.000", ""), "AA", NULL, 500, 500);
+  hm_leg_add(&leg, row("A", "1.000", ""), NULL, 500, 500);
   leg.decl_lost = 1;
-  assert_int_equal(hm_leg_add(&leg, reaction("r", "2.000", "A"), "AA", NULL, 500, 500), HM_ADMIT_ROW);
+  assert_int_equal(hm_leg_add(&leg, reaction("r", "2.000", "A"), NULL, 500, 500), HM_ADMIT_ROW);
   hm_leg_free(&leg);
 }
 
-/* A REDACT is never lost to a cap: dropped as a row past the row cap or as
- * a context child past the context cap, its target is kept and the filter
- * still hides it. */
+/* A REDACT is never lost to a cap: dropped as a row past the row cap, as a
+ * context child past the context cap, or on the CH C row-ahead move into a
+ * full context budget, its target is kept and the filter still hides it. */
 static void test_leg_redact_kept_past_every_cap(void **s)
 {
   struct hm_page_leg leg;
@@ -1146,16 +1185,28 @@ static void test_leg_redact_kept_past_every_cap(void **s)
 
   (void)s;
   memset(&leg, 0, sizeof(leg));
-  assert_int_equal(hm_leg_add(&leg, row("P", "1.000", ""), "AA", NULL, 1, 1), HM_ADMIT_ROW);
-  assert_int_equal(hm_leg_add(&leg, typed("D1", "2.000", HISTORY_REDACT, "T1 :why"), "AA",
+  assert_int_equal(hm_leg_add(&leg, row("P", "1.000", ""), NULL, 1, 1), HM_ADMIT_ROW);
+  assert_int_equal(hm_leg_add(&leg, typed("D1", "2.000", HISTORY_REDACT, "T1 :why"),
                               NULL, 1, 1), HM_DROP_ROW);
-  hm_leg_declare(&leg, "P", "c1", "", "AA");
-  assert_int_equal(hm_leg_add(&leg, bare_tag("c1", "3.000"), "AA", NULL, 1, 1), HM_ADMIT_CONTEXT);
-  hm_leg_declare(&leg, "P", "D3", "", "AA");
-  assert_int_equal(hm_leg_add(&leg, typed("D3", "5.000", HISTORY_REDACT, "T3"), "AA",
+  hm_leg_declare(&leg, "P", "c1", "", 1);
+  assert_int_equal(hm_leg_add(&leg, bare_tag("c1", "3.000"), NULL, 1, 1), HM_ADMIT_CONTEXT);
+  hm_leg_declare(&leg, "P", "D2", "", 1);
+  assert_int_equal(hm_leg_add(&leg, typed("D2", "4.000", HISTORY_REDACT, "T2"),
                               NULL, 1, 1), HM_DROP_CONTEXT);
-  assert_int_equal(hm_leg_add(&leg, typed("D2", "4.000", HISTORY_REDACT, "T2"), "AA",
-                              NULL, 1, 1), HM_DROP_ROW);
+  hm_leg_free(&leg);
+  assert_int_equal(leg.side.n, 0);   /* freed with the leg */
+
+  memset(&leg, 0, sizeof(leg));
+  assert_int_equal(hm_leg_add(&leg, typed("D1", "2.000", HISTORY_REDACT, "T1 :why"),
+                              NULL, 0, 1), HM_DROP_ROW);
+  hm_leg_add(&leg, bare_tag("c1", "3.000"), NULL, 1, 0);         /* a row, the cap 1 */
+  assert_int_equal(hm_leg_add(&leg, typed("D3", "5.000", HISTORY_REDACT, "T3"),
+                              NULL, 2, 0), HM_ADMIT_ROW);
+  hm_leg_declare(&leg, "c1", "D3", "", 0);                       /* row-ahead, ctx cap 0 */
+  assert_int_equal(leg.rows, 1);
+  assert_int_equal(leg.ctx, 0);
+  assert_string_equal(ids(leg.msgs), "c1");
+  hm_leg_add(&leg, typed("D2", "4.000", HISTORY_REDACT, "T2"), NULL, 1, 0);   /* row cap */
   assert_int_equal(leg.side.n, 3);
   assert_int_equal(leg.side.lost, 0);
 
@@ -1168,7 +1219,6 @@ static void test_leg_redact_kept_past_every_cap(void **s)
   assert_string_equal(ids(page), "N");
   history_free_messages(page);
   hm_leg_free(&leg);
-  assert_int_equal(leg.side.n, 0);   /* freed with the leg */
 }
 
 /* The side set is bounded: past HM_IDSET_MAX it is lost, and a lost side
@@ -1207,11 +1257,9 @@ static void test_idset_overflow_closed(void **s)
 }
 
 /* F-4's wiring: context children never count as rows -- extracting them
- * leaves the row count alone; the auto-replay delivers a channel only when
- * a row came, not context alone.  A declaration names only its own
- * responder's row: another store's page row of the same message stays a
- * row beside the child (the merge splices no child the page has as a
- * row), and a lost row's declaration is taken out by that responder. */
+ * leaves the row count alone; a row that came ahead of its declaration
+ * moves from the row budget to the context budget; the auto-replay
+ * delivers a channel only when a row came, not context alone. */
 static void test_leg_f4_wiring(void **s)
 {
   struct hm_page_leg leg;
@@ -1219,32 +1267,31 @@ static void test_leg_f4_wiring(void **s)
 
   (void)s;
   memset(&leg, 0, sizeof(leg));
-  hm_leg_declare(&leg, "R", "C1", "", "AA");
-  hm_leg_add(&leg, bare_tag("C1", "2.000"), "AA", NULL, 500, 500);
+  hm_leg_declare(&leg, "R", "C1", "", 500);
+  hm_leg_add(&leg, bare_tag("C1", "2.000"), NULL, 500, 500);
   assert_int_equal(hm_leg_has_rows(&leg), 0);      /* context alone: no delivery */
-  hm_leg_add(&leg, row("R", "1.000", ""), "AA", NULL, 500, 500);
-  hm_leg_declare(&leg, "R", "C2", "", "AA");
-  hm_leg_add(&leg, bare_tag("C2", "2.500"), "AA", NULL, 500, 500);
-  hm_leg_add(&leg, bare_tag("X", "3.000"), "AA", NULL, 500, 500);     /* AA's page row */
-  assert_int_equal(hm_leg_has_rows(&leg), 1);
-  hm_leg_declare(&leg, "R", "X", "+draft/react=y", "AB");         /* AB's child */
-  assert_int_equal(leg.ndecl, 1);
-  assert_int_equal(hm_leg_add(&leg, bare_tag("X", "3.000"), "AB", NULL, 500, 500),
-                   HM_ADMIT_CONTEXT);
+  hm_leg_add(&leg, row("R", "1.000", ""), NULL, 500, 500);
+  hm_leg_declare(&leg, "R", "C2", "", 500);
+  hm_leg_add(&leg, bare_tag("C2", "2.500"), NULL, 500, 500);
+  hm_leg_add(&leg, bare_tag("X", "3.000"), NULL, 500, 500);     /* a row, for now */
   assert_int_equal(leg.rows, 2);
+  assert_int_equal(leg.ctx, 2);
+  assert_int_equal(hm_leg_has_rows(&leg), 1);
+  hm_leg_declare(&leg, "R", "X", "+draft/react=y", 500);         /* row-ahead */
+  assert_int_equal(leg.rows, 1);
   assert_int_equal(leg.ctx, 3);
-  hm_leg_declare(&leg, "R", "LOST", "", "AB");        /* its row never comes */
-  assert_int_equal(hm_leg_forget_decl(&leg, "LOST", "AA", NULL, 0), 0);
-  assert_int_equal(hm_leg_forget_decl(&leg, "LOST", "AB", NULL, 0), 1);
-  assert_int_equal(hm_leg_forget_decl(&leg, "LOST", "AB", NULL, 0), 0);
+  assert_int_equal(leg.ndecl, 0);
+  hm_leg_declare(&leg, "R", "LOST", "", 500);        /* its row never comes */
+  assert_int_equal(hm_leg_forget_decl(&leg, "LOST", NULL, 0), 1);
+  assert_int_equal(hm_leg_forget_decl(&leg, "LOST", NULL, 0), 0);
   assert_int_equal(leg.ndecl, 0);
   ctx = hm_leg_extract_context(&leg);
   assert_string_equal(ids(ctx), "C1 C2 X");
   assert_string_equal(ctx->next->next->ctx_parent, "R");
   assert_string_equal(ctx->next->next->client_tags, "+draft/react=y");
-  assert_int_equal(leg.rows, 2);
+  assert_int_equal(leg.rows, 1);
   assert_int_equal(leg.ctx, 0);
-  assert_string_equal(ids(leg.msgs), "R X");
+  assert_string_equal(ids(leg.msgs), "R");
   history_free_messages(ctx);
   hm_leg_free(&leg);
 }
@@ -1334,11 +1381,11 @@ static void test_leg_forget_decl_parent(void **s)
 
   (void)s;
   memset(&leg, 0, sizeof(leg));
-  hm_leg_declare(&leg, "TARGET", "RD", "", "AA");
-  assert_int_equal(hm_leg_forget_decl(&leg, "RD", "AA", parent, sizeof parent), 1);
+  hm_leg_declare(&leg, "TARGET", "RD", "", 500);
+  assert_int_equal(hm_leg_forget_decl(&leg, "RD", parent, sizeof parent), 1);
   assert_string_equal(parent, "TARGET");
   assert_int_equal(leg.ndecl, 0);
-  assert_int_equal(hm_leg_forget_decl(&leg, "RD", "AA", parent, sizeof parent), 0);
+  assert_int_equal(hm_leg_forget_decl(&leg, "RD", parent, sizeof parent), 0);
   hm_leg_free(&leg);
 }
 
@@ -1353,8 +1400,8 @@ static void test_side_seeded_before_merge(void **s)
 
   (void)s;
   memset(&leg, 0, sizeof(leg));
-  hm_leg_add(&leg, typed("T", "1.000", HISTORY_PRIVMSG, NULL), "AA", NULL, 500, 500);
-  hm_leg_add(&leg, typed("D", "9.000", HISTORY_REDACT, "T :spam"), "AA", NULL, 500, 500);
+  hm_leg_add(&leg, typed("T", "1.000", HISTORY_PRIVMSG, NULL), NULL, 500, 500);
+  hm_leg_add(&leg, typed("D", "9.000", HISTORY_REDACT, "T :spam"), NULL, 500, 500);
   hm_idset_note_list(&leg.side, leg.msgs);
   hm_idset_note_list(&leg.side, NULL);
   assert_int_equal(leg.side.n, 1);
@@ -1365,87 +1412,28 @@ static void test_side_seeded_before_merge(void **s)
   hm_leg_free(&leg);
 }
 
-/* With three or more stores two responders can each declare the same
- * child.  Each declaration waits for its own responder's row: another
- * responder's row of that msgid neither takes it nor is made context by
- * it.  The second copy then takes its own declaration and is dropped
- * uncounted (H5), so copies of one child count once against the context
- * cap and a distinct child of the same time still gets in. */
+/* Minor 1: with three or more stores two responders can each declare the
+ * same child.  The second declaration must wait for its own row, not be
+ * swallowed by the first responder's row (already context) -- or the
+ * second copy arrives undeclared and is merged as a row. */
 static void test_leg_two_responders_declare_one_child(void **s)
 {
   struct hm_page_leg leg;
 
   (void)s;
   memset(&leg, 0, sizeof(leg));
-  hm_leg_add(&leg, row("P", "1.000", ""), "AA", NULL, 500, 2);
-  hm_leg_declare(&leg, "P", "X", "", "AA");
-  hm_leg_declare(&leg, "P", "X", "", "AB");
-  assert_int_equal(leg.ndecl, 2);
-  assert_int_equal(hm_leg_add(&leg, bare_tag("X", "5.000"), "AA", NULL, 500, 2),
+  hm_leg_add(&leg, row("P", "1.000", ""), NULL, 500, 500);
+  hm_leg_declare(&leg, "P", "X", "", 500);                       /* A */
+  assert_int_equal(hm_leg_add(&leg, bare_tag("X", "5.000"), NULL, 500, 500),
                    HM_ADMIT_CONTEXT);
+  hm_leg_declare(&leg, "P", "X", "", 500);                       /* B */
   assert_int_equal(leg.ndecl, 1);
-  assert_int_equal(hm_leg_add(&leg, bare_tag("X", "5.000"), "AB", NULL, 500, 2),
-                   HM_DROP_COPY);
-  assert_int_equal(leg.ndecl, 0);
-  hm_leg_declare(&leg, "P", "X", "", "AC");
-  assert_int_equal(hm_leg_add(&leg, bare_tag("X", "5.000"), "AC", NULL, 500, 2),
-                   HM_DROP_COPY);
-  hm_leg_declare(&leg, "P", "Y", "", "AC");
-  assert_int_equal(hm_leg_add(&leg, bare_tag("Y", "5.000"), "AC", NULL, 500, 2),
+  assert_int_equal(hm_leg_add(&leg, bare_tag("X", "5.000"), NULL, 500, 500),
                    HM_ADMIT_CONTEXT);
   assert_int_equal(leg.rows, 1);
   assert_int_equal(leg.ctx, 2);
-  /* AD's declaration of Z: AA's row Z is not its child, and stays a row. */
-  hm_leg_declare(&leg, "P", "Z", "", "AD");
-  assert_int_equal(hm_leg_add(&leg, bare_tag("Z", "6.000"), "AA", NULL, 500, 2),
-                   HM_ADMIT_ROW);
-  assert_int_equal(leg.ndecl, 1);
+  assert_int_equal(leg.ndecl, 0);
   hm_leg_free(&leg);
-}
-
-/* H5: every store asked may hold a row, so each answer can carry a copy
- * of it.  Another responder's copy of a row the leg holds is dropped
- * uncounted (HM_DROP_COPY): copies never fill the row cap and push out a
- * row held once, and the page is not cut for them.  The held row takes a
- * copy's tags only when it has none.  A copy is the same msgid, time and
- * type with the same parent of its own (hm_same_copy): one re-stamped with
- * another time is kept (the presence filter judges each time by itself),
- * and so is one whose +reply or REDACT target differs, which would place
- * it elsewhere or hide another row.  The requester's own rows are left to
- * the merge. */
-static void test_leg_copies_are_not_counted(void **s)
-{
-  struct hm_page_leg leg;
-  struct HistoryMessage *local = row("L", "1.000", ""), *m;
-
-  (void)s;
-  memset(&leg, 0, sizeof(leg));
-  assert_int_equal(hm_leg_add(&leg, row("A", "2.000", ""), "AA", local, 2, 500), HM_ADMIT_ROW);
-  m = row("A", "2.000", "+draft/react=a");
-  assert_int_equal(hm_leg_add(&leg, m, "AB", local, 2, 500), HM_DROP_COPY);
-  m = row("A", "2.000", "+draft/react=b");
-  assert_int_equal(hm_leg_add(&leg, m, "AC", local, 2, 500), HM_DROP_COPY);
-  assert_string_equal(leg.msgs->client_tags, "+draft/react=a");
-  assert_int_equal(hm_leg_add(&leg, row("B", "3.000", ""), "AA", local, 2, 500), HM_ADMIT_ROW);
-  assert_int_equal(hm_leg_add(&leg, row("B", "3.001", ""), "AB", local, 2, 500), HM_DROP_ROW);
-  assert_int_equal(hm_leg_add(&leg, row("L", "1.000", ""), "AA", local, 2, 500), HM_DROP_ROW);
-  assert_int_equal(leg.rows, 2);
-  hm_leg_free(&leg);
-
-  memset(&leg, 0, sizeof(leg));
-  assert_int_equal(hm_leg_add(&leg, typed("D", "4.000", HISTORY_REDACT, "T1"), "AA",
-                              NULL, 500, 500), HM_ADMIT_ROW);
-  assert_int_equal(hm_leg_add(&leg, typed("D", "4.000", HISTORY_REDACT, "T2"), "AB",
-                              NULL, 500, 500), HM_ADMIT_ROW);
-  assert_int_equal(hm_leg_add(&leg, bare_tag("R", "5.000"), "AA", NULL, 500, 500),
-                   HM_ADMIT_ROW);
-  assert_int_equal(hm_leg_add(&leg, reaction("R", "5.000", "P"), "AB", NULL, 500, 500),
-                   HM_ADMIT_ROW);
-  assert_int_equal(hm_leg_add(&leg, reaction("R", "5.000", "P"), "AC", NULL, 500, 500),
-                   HM_DROP_COPY);
-  assert_int_equal(leg.rows, 4);
-  hm_leg_free(&leg);
-  history_free_messages(local);
 }
 
 /* Minor 2: a request's CH B reassembly entries are keyed "<reqid>:<msgid>"
@@ -2333,11 +2321,11 @@ int main(void)
     cmocka_unit_test(test_leg_forget_decl_parent),
     cmocka_unit_test(test_side_seeded_before_merge),
     cmocka_unit_test(test_leg_two_responders_declare_one_child),
-    cmocka_unit_test(test_leg_copies_are_not_counted),
     cmocka_unit_test(test_chunk_of_request),
     cmocka_unit_test(test_responder_skip_keeps_redacts),
     cmocka_unit_test(test_idset_duplicates_do_not_overflow),
     cmocka_unit_test(test_children_wanted_cuts_at_newest_unreceived),
+    cmocka_unit_test(test_peer_children_wanted),
     cmocka_unit_test(test_children_wanted_all_received),
     cmocka_unit_test(test_children_wanted_none_received_skips_context),
     cmocka_unit_test(test_children_wanted_max),
