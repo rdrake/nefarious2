@@ -4473,18 +4473,31 @@ void clear_server_ad(struct Client *server)
   history_recv_peers_linked(storage_peers_linked());
 }
 
-/** Re-flood every known storage advertisement to a newly linked peer,
- * on behalf of each ad's owner.  Only the owner self-advertises (CH A S
- * at END_OF_BURST_ACK), so a server already behind a hub was never made
+/** Both bursts with @a newpeer are done: our own storage ad, then every
+ * known storage advertisement re-flooded to it on behalf of each ad's
+ * owner.  Only the owner self-advertises, so a server already behind a hub was never made
  * known to a peer that links later -- its ad stays NULL there and it is
  * never federated to, an asymmetric look-alike of the SOLO condition
  * (audit 2026-09-06 #21).  Skips servers reached VIA the new peer (they
  * are on its side and it already knows them). */
-void chathistory_reflood_ads(struct Client *newpeer)
+static int send_channel_advertisements(struct Client *server);
+
+void chathistory_link_ready(struct Client *newpeer)
 {
   int si;
   if (!newpeer || !IsServer(newpeer))
     return;
+  /* Ours first.  The retention tells the peer how far back our history
+   * really goes: the configured retention, or less once oldest-overall
+   * eviction left a coverage floor inside it (later changes go out as CH A
+   * R, chathistory_coverage_changed).  A trailing K says we answer CH Q K,
+   * the children request (W5 Task 14), unless CHATHISTORY_FED_CHILDREN is
+   * off.  Only when we store (CHATHISTORY_STORE), not just relay. */
+  if (feature_bool(FEAT_CHATHISTORY_STORE)) {
+    sendcmdto_one(&me, CMD_CHATHISTORY, newpeer, "A S %d%s", history_coverage_days(),
+                  feature_bool(FEAT_CHATHISTORY_FED_CHILDREN) ? " K" : "");
+    send_channel_advertisements(newpeer);   /* Layer 1: CH A F */
+  }
   for (si = 0; si < MAX_AD_SERVERS; si++) {
     struct ChathistoryAd *ad = server_ads[si];
     struct Client *owner;
@@ -4894,12 +4907,12 @@ static int channel_ad_callback(const char *channel, void *data)
   return 0;  /* Continue enumeration */
 }
 
-/** Send channel advertisements to a specific server.
- * Called after END_OF_BURST_ACK to advertise our local history channels.
+/** Send channel advertisements to a specific server, once both bursts
+ * with it are done (chathistory_link_ready).
  * @param[in] server Server to send advertisements to.
  * @return Number of channels advertised, or -1 on error.
  */
-int send_channel_advertisements(struct Client *server)
+static int send_channel_advertisements(struct Client *server)
 {
   struct ChannelAdCtx ctx;
   int count;
@@ -5245,6 +5258,8 @@ struct RdxCatchup {
   int      round;
   uint64_t start_ms;      /* when this round was issued */
   uint64_t last_ms;       /* newest row time seen (for a truncated continuation) */
+  int      again;         /* the store advertised again meanwhile: ask it once
+                           * more when this catch-up ends (redact_catchup_kick) */
 };
 
 static struct FedRequest *find_fed_request(const char *reqid);
@@ -5390,9 +5405,20 @@ static void complete_redact_catchup(struct FedRequest *req)
 
     if (wd == RDX_WM_SET_CONTINUE) {
       int miss = 0;
-      if (!start_redact_catchup(rc->store_yxx, rc->last_ms, rc->round + 1, &miss))
+      struct FedRequest *next = start_redact_catchup(rc->store_yxx, rc->last_ms,
+                                                     rc->round + 1, &miss);
+
+      if (next)
+        ((struct RdxCatchup *)next->cb_data)->again = rc->again;
+      else
         rdx_retry_arm(idx, 0, miss ? "its next round found no free request slot"
                                    : "its next round could not start");
+    } else if (rc->again && rdx_retry_decide(wd, req->fed_truncated) == RDX_RETRY_NONE) {
+      /* It came back while this was out (a quick relink under the same
+       * numeric, or its ad twice in a netjoin): what it took since this
+       * round was asked is asked for now. */
+      rdx_retry_reset(idx);
+      rdx_retry_arm(idx, 1, "it advertised again while asked");
     } else {
       switch (rdx_retry_decide(wd, req->fed_truncated)) {
       case RDX_RETRY_BACKOFF:
@@ -5472,12 +5498,23 @@ static void redact_catchup_kick(unsigned int store_num)
 {
   char yxx[4];
   uint64_t wm;
-  int miss = 0;
+  int i, miss = 0;
   if (!feature_bool(FEAT_CHATHISTORY_FEDERATION) || !history_is_available())
     return;
+  inttobase64(yxx, (int)store_num, 2);
+  /* One catch-up per store at a time: in a netjoin its ad can reach us
+   * twice (relayed live, and again in a peer's reflood), and each is a
+   * return (ad_store_back).  The one out is asked to run once more when
+   * it ends: this return may be a relink under the same numeric, with
+   * REDACTs taken after that one was asked. */
+  for (i = 0; i < MAX_FED_REQUESTS; i++)
+    if (fed_requests[i] && fed_requests[i]->completion_cb == complete_redact_catchup
+        && !strcmp(((struct RdxCatchup *)fed_requests[i]->cb_data)->store_yxx, yxx)) {
+      ((struct RdxCatchup *)fed_requests[i]->cb_data)->again = 1;
+      return;
+    }
   wm = history_redact_watermark_get();
-  if (!start_redact_catchup(inttobase64(yxx, (int)store_num, 2),
-                            wm > 60000 ? wm - 60000 : 0, 1, &miss) && miss)
+  if (!start_redact_catchup(yxx, wm > 60000 ? wm - 60000 : 0, 1, &miss) && miss)
     rdx_retry_arm((int)store_num, 0, "no free request slot");
 }
 
