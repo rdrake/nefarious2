@@ -3122,8 +3122,7 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
     return 0;   /* PENDING (wait for more pieces) or ERROR: nothing to merge */
 
   /* Checked once, on the whole row, against one reading of the clock. */
-  if (md_row_from_future(&st, hlc_wall_clock_ms(), hlc_global()->physical_ms,
-                         hlc_max_forward_ms())) {
+  if (md_stamp_ahead(&st, hlc_wall_clock_ms(), hlc_max_forward_ms())) {
     log_write(LS_SYSTEM, L_WARNING, 0,
               "ms_metadata: stamped row for %s/%s from %C reads too far "
               "ahead of our clock — dropped, not relayed",
@@ -3288,8 +3287,7 @@ static int ms_metadata_channel_stamped(struct Client *cptr, struct Client *sptr,
       != MD_CHUNK_DONE)
     return 0;
 
-  if (md_row_from_future(&st, hlc_wall_clock_ms(), hlc_global()->physical_ms,
-                         hlc_max_forward_ms())) {
+  if (md_stamp_ahead(&st, hlc_wall_clock_ms(), hlc_max_forward_ms())) {
     log_write(LS_SYSTEM, L_WARNING, 0,
               "ms_metadata: stamped row for %s/%s from %C reads too far "
               "ahead of our clock — dropped, not relayed",

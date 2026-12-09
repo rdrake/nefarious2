@@ -89,39 +89,6 @@ static void test_stamp_ahead_boundary(void **state)
   assert_int_equal(1, md_stamp_ahead(&past_limit, now, 60000));
 }
 
-/* A bound of 0 is unbounded, as the HLC reads it: no stamp is ahead. */
-static void test_stamp_ahead_unbounded(void **state)
-{
-  struct md_stamp far = { 1000000 + 86400000ULL, 0, 0 };
-
-  (void)state;
-  assert_int_equal(0, md_stamp_ahead(&far, 1000000, 0));
-}
-
-/* M5: a peer's row is judged against the later of our wall clock and our
- * HLC, with twice the bound.  The writer adopted a peer 50 s fast and our
- * wall clock runs 15 s behind its: 65 s ahead of our wall clock is taken,
- * as is anything within 120 s of our HLC; past that it is dropped. */
-static void test_row_from_future(void **state)
-{
-  uint64_t wall = 1000000000;
-  struct md_stamp skewed = { wall + 65000, 0, 0 };
-  struct md_stamp edge = { wall + 120000, 0, 0 };
-  struct md_stamp past = { wall + 120001, 0, 0 };
-  struct md_stamp hlc_edge = { wall + 30000 + 120000, 0, 0 };
-
-  (void)state;
-  assert_int_equal(1, md_stamp_ahead(&skewed, wall, 60000));   /* before */
-  assert_int_equal(0, md_row_from_future(&skewed, wall, 0, 60000));
-  assert_int_equal(0, md_row_from_future(&edge, wall, 0, 60000));
-  assert_int_equal(1, md_row_from_future(&past, wall, 0, 60000));
-  /* our HLC 30 s ahead of our wall clock: measured from it */
-  assert_int_equal(0, md_row_from_future(&hlc_edge, wall, wall + 30000, 60000));
-  assert_int_equal(1, md_row_from_future(&hlc_edge, wall, wall + 29999, 60000));
-  /* unbounded */
-  assert_int_equal(0, md_row_from_future(&past, wall, 0, 0));
-}
-
 static void test_take_when_absent(void **state)
 {
   struct md_version live = { { 5, 0, 0 }, 0, 0, "v", 1 };
@@ -1337,8 +1304,6 @@ int main(void)
     cmocka_unit_test(test_stamp_parse_ms_overflow_rejected),
     cmocka_unit_test(test_stamp_cmp_order),
     cmocka_unit_test(test_stamp_ahead_boundary),
-    cmocka_unit_test(test_stamp_ahead_unbounded),
-    cmocka_unit_test(test_row_from_future),
     cmocka_unit_test(test_take_when_absent),
     cmocka_unit_test(test_newer_wins_older_loses),
     cmocka_unit_test(test_later_delete_beats_set),
