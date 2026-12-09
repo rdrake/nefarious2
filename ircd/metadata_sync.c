@@ -266,7 +266,7 @@ int metadata_account_write(struct Client *src, const char *account,
   if (!src || !account || !account[0] || !key)
     return -1;
 
-  st = metadata_stamp_now();
+  st = metadata_account_stamp_next(account, key);
   v.st = st;
   v.tombstone = (value == NULL);
   v.vis = vis;
