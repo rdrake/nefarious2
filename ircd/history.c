@@ -3561,6 +3561,17 @@ static const char recv_peer_key[] = "\0recv_peer";
 static uint64_t recv_peer_ms;           /**< the row's value (0: none) */
 static int recv_peers_now;              /**< storage peers linked right now */
 
+/** One meta row per storage peer (H1): m_chathistory.c's absences of that
+ * store, under "\0recv_absence:" and its name case-folded -- a meta row as
+ * the others (no channel key can meet it, the casefold migration leaves
+ * it, the boot walk skips it).  The value is one byte, whether the store
+ * was linked and caught up here, then each interval's start and end (unix
+ * seconds, 8 bytes LE each; end 0: still away).  Written as they change
+ * (history_recv_absences_put), read at boot (history_recv_absences_each). */
+static const char recv_absence_prefix[] = "\0recv_absence:";
+#define RECV_ABSENCE_PLEN (sizeof(recv_absence_prefix) - 1)
+#define RECV_ABSENCE_KMAX (RECV_ABSENCE_PLEN + HOSTLEN)
+
 /** The heartbeat's period: ircd.c's minute timer (presence_alive_callback). */
 #define RECV_ALIVE_PERIOD_MS 60000LL
 /** How far a stored mark may legitimately pass the stored heartbeat (R42):
@@ -3802,6 +3813,100 @@ static uint64_t recv_meta_read(const char *key, size_t klen)
 static uint64_t recv_alive_read(void)
 {
   return recv_meta_read(recv_alive_key, RECV_ALIVE_KLEN);
+}
+
+/** Store @a name's absence row key into @a key.  @return Its length. */
+static size_t recv_absence_key(char key[RECV_ABSENCE_KMAX], const char *name)
+{
+  size_t n = strlen(name);
+
+  if (n > HOSTLEN)
+    n = HOSTLEN;
+  memcpy(key, recv_absence_prefix, RECV_ABSENCE_PLEN);
+  db_casefold_bytes(key + RECV_ABSENCE_PLEN, name, n);
+  return RECV_ABSENCE_PLEN + n;
+}
+
+int history_recv_absences_put(const char *name, int linked, const int64_t *iv, int n)
+{
+  unsigned char v[1 + 16 * HISTORY_ABSENCES_MAX];
+  char key[RECV_ABSENCE_KMAX];
+  size_t klen;
+  struct db_writebatch *wb;
+  int i, rc;
+
+  if (!history_available || !history_cf_recv)
+    return 0;            /* nothing is kept: nothing to retry */
+  if (n > HISTORY_ABSENCES_MAX)
+    n = HISTORY_ABSENCES_MAX;
+  klen = recv_absence_key(key, name);
+  wb = db_writebatch_new(history_db_env);
+  if (!wb)
+    return -1;
+  if (!linked && n == 0)
+    rc = db_writebatch_del(wb, history_cf_recv, key, klen);
+  else {
+    v[0] = linked ? 1 : 0;
+    for (i = 0; i < 2 * n; i++)
+      rcv_ms_pack(iv[i], v + 1 + 8 * i);
+    rc = db_writebatch_put(wb, history_cf_recv, key, klen, v, (size_t)(1 + 16 * n));
+  }
+  if (rc == DB_OK)
+    rc = db_writebatch_commit(wb, /*sync_durably=*/0);
+  db_writebatch_destroy(wb);
+  if (rc != DB_OK) {
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "history: storage peer %s's absences not stored: %s; tried "
+              "again each minute", name, db_strerror(rc));
+    return -1;
+  }
+  return 0;
+}
+
+void history_recv_absences_each(void (*cb)(const char *name, int linked,
+                                           const int64_t *iv, int n, time_t alive))
+{
+  struct db_iter *it;
+  time_t alive = (time_t)(recv_alive_read() / 1000ULL);
+  int rc, rows = 0;
+
+  if (!history_available || !history_cf_recv)
+    return;
+  it = db_iter_open(history_db_env, history_cf_recv, NULL);
+  if (!it) {
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "history: storage peers' absences not read (no iterator): "
+              "none is taken as away until it leaves again");
+    return;
+  }
+  for (rc = db_iter_seek(it, recv_absence_prefix, RECV_ABSENCE_PLEN);
+       rc == DB_OK && db_iter_valid(it); rc = db_iter_next(it)) {
+    size_t kl = 0, vl = 0;
+    const char *k = (const char *)db_iter_key(it, &kl);
+    const unsigned char *v = (const unsigned char *)db_iter_value(it, &vl);
+    char name[HOSTLEN + 1];
+    int64_t iv[2 * HISTORY_ABSENCES_MAX];
+    int i, n;
+
+    if (!k || kl < RECV_ABSENCE_PLEN || memcmp(k, recv_absence_prefix, RECV_ABSENCE_PLEN))
+      break;
+    if (kl == RECV_ABSENCE_PLEN || kl > RECV_ABSENCE_KMAX || !v || vl < 1
+        || (vl - 1) % 16 != 0 || (vl - 1) / 16 > HISTORY_ABSENCES_MAX)
+      continue;   /* not one this build wrote: ignored */
+    n = (int)((vl - 1) / 16);
+    for (i = 0; i < 2 * n; i++)
+      (void)rcv_ms_unpack(v + 1 + 8 * i, 8, &iv[i]);
+    memcpy(name, k + RECV_ABSENCE_PLEN, kl - RECV_ABSENCE_PLEN);
+    name[kl - RECV_ABSENCE_PLEN] = '\0';
+    cb(name, v[0] != 0, iv, n, alive);
+    rows++;
+  }
+  if (rc != DB_OK && rc != DB_NOTFOUND)
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "history: storage peers' absences read only in part (%d rows: "
+              "%s); a store whose row was not read is not taken as away "
+              "until it leaves again", rows, db_strerror(rc));
+  db_iter_close(it);
 }
 
 /** Read the record under @a key into *@a r (zeroed when there is none).
