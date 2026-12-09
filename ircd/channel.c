@@ -2870,12 +2870,12 @@ find_delayed_joins(const struct Channel *chan)
 }
 
 static void
-show_delayed_joins(const struct Channel *chan)
+show_delayed_joins(const struct Channel *chan, const char *event_msgid)
 {
   struct Membership *memb;
   for (memb = chan->members; memb; memb = memb->next_member)
     if (IsDelayedJoin(memb))
-      RevealDelayedJoin(memb, NULL);
+      RevealDelayedJoin(memb, event_msgid);
 }
 
 /** Flush out the modes
@@ -2991,7 +2991,8 @@ modebuf_flush_int(struct ModeBuf *mbuf, int all)
       mbuf->mb_add |= MODE_WASDELJOINS;
       mbuf->mb_rem &= ~MODE_WASDELJOINS;
     } else
-      show_delayed_joins(mbuf->mb_channel);
+      show_delayed_joins(mbuf->mb_channel,
+                         mbuf->mb_event_msgid[0] ? mbuf->mb_event_msgid : NULL);
   }
 
   /* +d must be cleared if +D is set */
@@ -3216,12 +3217,39 @@ modebuf_flush_int(struct ModeBuf *mbuf, int all)
 		addbuf_i ? "+" : "", addbuf, remstr, addstr);
 
     if (mbuf->mb_dest & MODEBUF_DEST_CHANNEL) {
+      char mode_text[512];
+
+      /* What the line shows: its row's text, and what an event's line id
+       * is made from. */
+      ircd_snprintf(0, mode_text, sizeof(mode_text), "%s%s%s%s%s%s%s%s",
+                    rembuf_i || rembuf_local_i ? "-" : "",
+                    rembuf, rembuf_local,
+                    addbuf_i || addbuf_local_i ? "+" : "",
+                    addbuf, addbuf_local,
+                    remstr, addstr);
       if (feature_bool(FEAT_MSGID)) {
-        /* Reuse incoming S2S msgid for cross-server consistency */
-        if (mbuf->mb_connect && cli_s2s_msgid(mbuf->mb_connect)[0]) {
+        /* An event's line (modebuf_event, a CLEARMODE): every chunk's id
+         * made from the event's and what the chunk shows, so the servers
+         * that show the same line agree on its id, and lines that differ
+         * (another server cut the event in another order) never share
+         * one (H9 fix round).  Else the incoming S2S msgid, for
+         * cross-server consistency: the first chunk only -- never two
+         * MODE lines under one msgid. */
+        if (mbuf->mb_event_msgid[0]
+            && msgid_derive_chunk(mode_msgid, sizeof(mode_msgid), mbuf->mb_event_msgid,
+                                  mbuf->mb_channel->chname, mode_text)) {
+          mode_time_ms = mbuf->mb_event_ms;
+        } else if (!mbuf->mb_line_id_used && mbuf->mb_event_msgid[0]) {
+          /* an event id that is not a minted one: the first chunk */
+          ircd_strncpy(mode_msgid, mbuf->mb_event_msgid, sizeof(mode_msgid));
+          mode_time_ms = mbuf->mb_event_ms;
+          mbuf->mb_line_id_used = 1;
+        } else if (mbuf->mb_connect && cli_s2s_msgid(mbuf->mb_connect)[0]
+                   && !mbuf->mb_line_id_used && !mbuf->mb_event_msgid[0]) {
           ircd_strncpy(mode_msgid, cli_s2s_msgid(mbuf->mb_connect),
                        sizeof(mode_msgid));
           mode_time_ms = cli_s2s_time_ms(mbuf->mb_connect);
+          mbuf->mb_line_id_used = 1;
         } else {
           generate_msgid(mode_msgid, sizeof(mode_msgid));
         }
@@ -3235,29 +3263,15 @@ modebuf_flush_int(struct ModeBuf *mbuf, int all)
       sendcmdto_channel_butserv_respond(app_source, CMD_MODE, mbuf->mb_channel,
                                         (mbuf->mb_connect && MyUser(mbuf->mb_connect))
                                         ? mbuf->mb_connect : NULL, 0,
-                                        "%H %s%s%s%s%s%s%s%s", mbuf->mb_channel,
-                                        rembuf_i || rembuf_local_i ? "-" : "",
-                                        rembuf, rembuf_local,
-                                        addbuf_i || addbuf_local_i ? "+" : "",
-                                        addbuf, addbuf_local,
-                                        remstr, addstr);
+                                        "%H %s", mbuf->mb_channel, mode_text);
 
       sendcmdto_set_client_msgid(NULL);
 
 #ifdef USE_ROCKSDB
       /* Store MODE event in history — same msgid as broadcast;
        * receiver-side like the other event stores. */
-      {
-        char mode_text[512];
-        ircd_snprintf(0, mode_text, sizeof(mode_text), "%s%s%s%s%s%s%s%s",
-                      rembuf_i || rembuf_local_i ? "-" : "",
-                      rembuf, rembuf_local,
-                      addbuf_i || addbuf_local_i ? "+" : "",
-                      addbuf, addbuf_local,
-                      remstr, addstr);
-        store_channel_event(mbuf->mb_source, mbuf->mb_channel, mode_text, HISTORY_MODE,
-                            mode_msgid[0] ? mode_msgid : NULL, mode_time_ms);
-      }
+      store_channel_event(mbuf->mb_source, mbuf->mb_channel, mode_text, HISTORY_MODE,
+                          mode_msgid[0] ? mode_msgid : NULL, mode_time_ms);
 #endif
     }
   }
@@ -3471,6 +3485,9 @@ modebuf_init(struct ModeBuf *mbuf, struct Client *source,
   mbuf->mb_channel = chan;
   mbuf->mb_dest = dest;
   mbuf->mb_count = 0;
+  mbuf->mb_line_id_used = 0;
+  mbuf->mb_event_msgid[0] = '\0';
+  mbuf->mb_event_ms = 0;
 
   /* clear each mode-with-parameter slot */
   for (i = 0; i < MAXMODEPARAMS; i++) {
@@ -3559,6 +3576,18 @@ modebuf_mode_uint(struct ModeBuf *mbuf, unsigned int mode, unsigned int uint)
   if (++mbuf->mb_count >=
       (MAXMODEPARAMS - (mbuf->mb_dest & MODEBUF_DEST_DEOP ? 1 : 0)))
     modebuf_flush_int(mbuf, 0);
+}
+
+/** Name the event this ModeBuf's lines show: each MODE line takes an id
+ * made from @a msgid and what it shows (msgid_derive_chunk), at @a ms,
+ * and every member its -D reveals gets a JOIN made from @a msgid
+ * (RevealDelayedJoin).  For a caller that relays the line with that id
+ * (CLEARMODE), so that every server shows one event under the same ids. */
+void
+modebuf_event(struct ModeBuf *mbuf, const char *msgid, uint64_t ms)
+{
+  ircd_strncpy(mbuf->mb_event_msgid, msgid, sizeof(mbuf->mb_event_msgid));
+  mbuf->mb_event_ms = ms;
 }
 
 /** append a string mode
@@ -6072,9 +6101,7 @@ joinbuf_join(struct JoinBuf *jbuf, struct Channel *chan, unsigned int flags)
         for (pm = chan->members; pm; pm = pm->next_member) {
           struct Client *to = pm->user;
 
-          if (!MyUser(to) || (to != jbuf->jb_source
-                              && !(IsBouncerAlias(to)
-                                   && cli_alias_primary(to) == jbuf->jb_source)))
+          if (!IsOwnLocalConn(to, jbuf->jb_source))
             continue;
           sendcmdto_one_event(jbuf->jb_source, CMD_PART, to, to == jbuf->jb_asker,
                               (flags & CHFL_BANNED || !jbuf->jb_comment) ?
@@ -6256,9 +6283,7 @@ joinbuf_join(struct JoinBuf *jbuf, struct Channel *chan, unsigned int flags)
       for (dm = chan->members; dm; dm = dm->next_member) {
         struct Client *to = dm->user;
 
-        if (!MyUser(to) || (to != jbuf->jb_source
-                            && !(IsBouncerAlias(to)
-                                 && cli_alias_primary(to) == jbuf->jb_source)))
+        if (!IsOwnLocalConn(to, jbuf->jb_source))
           continue;
         if (to == jbuf->jb_asker || (!jbuf->jb_asker && to == jbuf->jb_source)) {
           if (CapRecipientHas(to, CAP_EXTJOIN))
@@ -6275,13 +6300,10 @@ joinbuf_join(struct JoinBuf *jbuf, struct Channel *chan, unsigned int flags)
           sendcmdto_one_event(jbuf->jb_source, CMD_JOIN, to, 0, ":%H", chan);
       }
 
-#ifdef USE_ROCKSDB
-      /* Store DELJOINS JOIN event in history (receiver-side) */
-      if (MyUser(jbuf->jb_source))
-        store_channel_event(jbuf->jb_source, chan, "", HISTORY_JOIN, join_msgid,
-                            memb ? (uint64_t)memb->join_tv.tv_sec * 1000
-                                   + memb->join_tv.tv_usec / 1000 : 0);
-#endif
+      /* Not stored: the channel never saw this JOIN, and its PART is not
+       * stored either.  The JOIN that reveals the member is, on every
+       * server under one msgid (RevealDelayedJoin); a row here too was a
+       * second JOIN that no other store had (H9). */
     }
 
     /* Clear msgid override after all JOIN sends */
@@ -6504,11 +6526,14 @@ void RevealDelayedJoin(struct Membership *member, const char *event_msgid)
     sendcmdto_set_client_event(reveal_msgid, reveal_ms);
   }
 
+  /* Not to the member's own devices here: the hidden JOIN went to them
+   * already (joinbuf_join), so this one would be a second self-JOIN. */
   sendcmdto_channel_capab_butserv_butone(member->user, CMD_JOIN, member->channel,
-                                   member->user, 0, CAP_NONE, CAP_EXTJOIN, "%H",
-                                   member->channel);
+                                   member->user, SKIP_SESSION, CAP_NONE, CAP_EXTJOIN,
+                                   "%H", member->channel);
   sendcmdto_channel_capab_butserv_butone(member->user, CMD_JOIN, member->channel,
-                                   member->user, 0, CAP_EXTJOIN, CAP_NONE, "%H %s :%s",
+                                   member->user, SKIP_SESSION, CAP_EXTJOIN, CAP_NONE,
+                                   "%H %s :%s",
                                    member->channel,
                                    IsAccount(member->user) ? cli_account(member->user) : "*",
                                    cli_info(member->user));
