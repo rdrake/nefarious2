@@ -80,8 +80,26 @@ extern int md_stamp_format(char *buf, size_t len, const struct md_stamp *s);
  */
 extern int md_stamp_cmp(const struct md_stamp *a, const struct md_stamp *b);
 
+/** Is a peer's stamped row too far ahead to take (M5)?  Judged against
+ * this server's wall clock @a wall_ms with twice the bound
+ * @a max_forward_ms (0: unbounded): the writer's HLC may sit the bound
+ * ahead of its own wall clock, and its wall clock up to the bound ahead
+ * of ours.  A row past that is a clock gone wrong.  A row taken here may
+ * be ahead of what our HLC adopts (wall + bound); a local write to it is
+ * stamped past it (md_stamp_beat()), so it still wins.
+ * @return 1 to drop it, 0 to take it. */
+extern int md_row_from_future(const struct md_stamp *s, uint64_t wall_ms,
+                              uint64_t max_forward_ms);
+
+/** Move a local write's stamp @a st past @a prev, the stamp of the row it
+ * replaces, when it is not already later: @a prev's time with the next
+ * logical count, keeping @a st's node.  A row taken from a peer whose
+ * clock runs ahead of ours stays ahead of our HLC; a write here, made
+ * after it, must still win.  @a prev NULL: nothing to beat. */
+extern void md_stamp_beat(struct md_stamp *st, const struct md_stamp *prev);
+
 /** Whether @a s claims to be more than @a max_forward_ms ahead of
- * @a now_ms. Compares by subtraction (never by adding @a max_forward_ms
+ * @a now_ms (0: no bound, never ahead). Compares by subtraction (never by adding @a max_forward_ms
  * to @a s, which could overflow); a stamp at or behind @a now_ms is
  * never "ahead". @a max_forward_ms is the already-normalised allowed
  * clock-skew forward slack -- computing or clamping that normalised

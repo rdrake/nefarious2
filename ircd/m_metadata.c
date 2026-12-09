@@ -1556,6 +1556,7 @@ static int metadata_cmd_clear(struct Client *sptr, int parc, char *parv[])
           continue;
         ircd_strncpy(keys[n].key, entry->key, sizeof(keys[n].key));
         keys[n].vis = entry->visibility;
+        md_stamp_beat(&st, &entry->st);   /* each delete wins (M5) */
         n++;
       }
 
@@ -3122,7 +3123,7 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
     return 0;   /* PENDING (wait for more pieces) or ERROR: nothing to merge */
 
   /* Checked once, on the whole row, against one reading of the clock. */
-  if (md_stamp_ahead(&st, hlc_wall_clock_ms(), hlc_max_forward_ms())) {
+  if (md_row_from_future(&st, hlc_wall_clock_ms(), hlc_max_forward_ms())) {
     log_write(LS_SYSTEM, L_WARNING, 0,
               "ms_metadata: stamped row for %s/%s from %C reads too far "
               "ahead of our clock — dropped, not relayed",
@@ -3287,7 +3288,7 @@ static int ms_metadata_channel_stamped(struct Client *cptr, struct Client *sptr,
       != MD_CHUNK_DONE)
     return 0;
 
-  if (md_stamp_ahead(&st, hlc_wall_clock_ms(), hlc_max_forward_ms())) {
+  if (md_row_from_future(&st, hlc_wall_clock_ms(), hlc_max_forward_ms())) {
     log_write(LS_SYSTEM, L_WARNING, 0,
               "ms_metadata: stamped row for %s/%s from %C reads too far "
               "ahead of our clock — dropped, not relayed",
@@ -3471,7 +3472,7 @@ int ms_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
        * write itself is a no-op (metadata_write_versioned's own guard)
        * when storage isn't available. */
       if (metadata_lmdb_is_available()) {
-        st = metadata_stamp_now();
+        st = metadata_account_stamp_next(account_name, key);
         rc = metadata_account_put_versioned(account_name, key, value, visibility, &st);
         (void)rc;
       }

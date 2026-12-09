@@ -857,6 +857,43 @@ static void a_newer_channel_row_wins(void **state)
   drop_chan(c);
 }
 
+/* M5: a row taken from a peer whose clock runs ahead of ours, beyond what
+ * our HLC adopts, does not make a local write lose: the write is stamped
+ * past it, on a channel and on an account. */
+static void a_local_write_beats_a_row_from_a_fast_peer(void **state)
+{
+  struct Channel *c = new_chan("#fast", 0);
+  struct md_version v, out;
+  char buf[METADATA_VALUE_LEN];
+  uint64_t ahead = hlc_wall_clock_ms() + 110000;
+  struct md_stamp far = { ahead, 4, 9 }, st;
+  int ov;
+
+  (void)state;
+  max_forward = 60000;
+  hlc_init(5);
+  v = live_at(0, "peer");
+  v.st = far;
+  assert_int_equal(metadata_channel_merge(c, "k", &v, &ov), 1);
+  assert_int_equal(metadata_channel_write(c, "k", "mine", 0, &out), 1);
+  assert_string_equal(chan_value(c, "k"), "mine");
+  assert_true(md_stamp_cmp(&out.st, &far) > 0);
+  assert_int_equal(out.st.node, 5);
+  drop_chan(c);
+
+  assert_int_equal(metadata_account_put_versioned("fay", "bio", "peer", 0,
+                                                  &far), 0);
+  st = metadata_account_stamp_next("fay", "bio");
+  assert_true(md_stamp_cmp(&st, &far) > 0);
+  assert_int_equal(metadata_account_set("fay", "bio", "mine", 0), 0);
+  assert_int_equal(metadata_account_get_version("fay", "bio", &out, buf,
+                                                sizeof(buf)), 0);
+  assert_true(md_stamp_cmp(&out.st, &far) > 0);
+  /* a row we have none of: now */
+  st = metadata_account_stamp_next("fay", "other");
+  assert_true(st.ms <= hlc_wall_clock_ms());
+}
+
 static void a_channel_tombstone_blocks_an_older_row(void **state)
 {
   struct Channel *c = new_chan("#tomb", 0);
@@ -1752,6 +1789,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(the_notes_kept_are_bounded_by_the_connections_cap_now, setup, teardown),
     cmocka_unit_test_setup_teardown(each_holders_ceiling_is_four_times_its_cap_never_under_80, setup, teardown),
     cmocka_unit_test_setup_teardown(a_newer_channel_row_wins, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_local_write_beats_a_row_from_a_fast_peer, setup, teardown),
     cmocka_unit_test_setup_teardown(a_channel_tombstone_blocks_an_older_row, setup, teardown),
     cmocka_unit_test_setup_teardown(an_unstamped_channel_row_loses, setup, teardown),
     cmocka_unit_test_setup_teardown(a_registered_channel_stores_the_rows_stamp, setup, teardown),
