@@ -1243,4 +1243,5 @@ void sendrawto_one(struct Client *p0, const char *p1, ...) { never("sendrawto_on
 time_t stale_limit(void) { never("stale_limit"); }
 void timer_add(struct Timer *p0, EventCallBack p1, void *p2, enum TimerType p3, time_t p4) { never("timer_add"); }
 void timer_del(struct Timer *p0) { never("timer_del"); }
+void timer_chg(struct Timer *p0, enum TimerType p1, time_t p2) { never("timer_chg"); }
 struct Timer *timer_init(struct Timer *p0) { never("timer_init"); }

@@ -2948,6 +2948,7 @@ static unsigned long fed_reqid_counter = 0;
 
 static int server_ad_index(struct Client *server);   /* below */
 static void fed_note_asked(struct FedRequest *req, struct Client *server, int k_leg);
+static int fed_ask_peer_children(struct FedRequest *req);
 
 /** Context for federated TARGETS query, stored in FedRequest.cb_data. */
 struct TargetsFedContext {
@@ -6329,6 +6330,17 @@ static void fed_timeout_callback(struct Event *ev)
 
   switch (ev_type(ev)) {
   case ET_EXPIRE:
+    /* Both legs in before the deadline: a store's departure settled the
+     * last E owed (chathistory_fed_store_gone moved the timer to now).
+     * The peers' rows' children are asked as at a last E (H2), within
+     * the request's own deadline; the timer stays. */
+    if (req->servers_pending <= 0 && req->k_pending <= 0
+        && req->start_time + feature_int(FEAT_CHATHISTORY_TIMEOUT) > CurrentTime
+        && fed_ask_peer_children(req) > 0) {
+      timer_chg(&req->timer, TT_ABSOLUTE,
+                req->start_time + feature_int(FEAT_CHATHISTORY_TIMEOUT));
+      break;
+    }
     /* Timer expired - complete with whatever we have.  Any responder
      * that never answered means the page is INCOMPLETE: mark it so the
      * merged completeness withholds @draft/chathistory-end instead of
@@ -6618,8 +6630,10 @@ static int fed_ask_peer_children(struct FedRequest *req)
   if (rows == 0)
     return 0;
   kids = (const char **)MyMalloc((size_t)rows * sizeof(*kids));
-  k_n = hm_peer_children_wanted(req->leg.msgs, req->local_msgs, fed_k_listed_cb, req,
-                                fed_ctx_received, req->target, kids, rows);
+  k_n = hm_peer_children_wanted(req->leg.msgs, req->local_msgs,
+                                req->around ? 0 : req->limit, req->keep_oldest,
+                                fed_k_listed_cb, req, fed_ctx_received, req->target,
+                                kids, rows);
   if (k_n > 0)
     asked = fed_ask_children(req, kids, k_n);
   MyFree(kids);
@@ -7405,6 +7419,7 @@ static void autoreplay_next_channel(struct AutoReplayContext *ctx)
     req->local_msgs = NULL;
     req->local_count = 0;
     req->leg.derive = 1;   /* a page: F-3's fallback may apply */
+    req->type_mask = ctx->type_mask;   /* as its CH Q (and a children ask) */
     req->start_time = CurrentTime;
     req->limit = ctx->limit;
     req->ops_override = 0;

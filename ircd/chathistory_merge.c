@@ -542,49 +542,56 @@ int hm_children_wanted(const struct HistoryMessage *rows,
   return out;
 }
 
-static int by_row_time(const void *a, const void *b)
-{
-  uint64_t x = hm_ts_ms((*(const struct HistoryMessage *const *)a)->timestamp);
-  uint64_t y = hm_ts_ms((*(const struct HistoryMessage *const *)b)->timestamp);
-
-  return x < y ? -1 : x > y;
-}
-
-static int has_msgid(const struct HistoryMessage *rows, const char *msgid)
-{
-  for (; rows; rows = rows->next)
-    if (!rows->is_context && strcmp(rows->msgid, msgid) == 0)
-      return 1;
-  return 0;
-}
+static int hm_row_qcmp(const void *a, const void *b);
 
 int hm_peer_children_wanted(const struct HistoryMessage *peer,
                             const struct HistoryMessage *local,
+                            int limit, int keep_oldest,
                             int (*listed)(const char *msgid, void *ctx),
                             void *lctx,
                             int (*received)(uint64_t ms, void *ctx), void *rctx,
                             const char **ids, int max)
 {
-  const struct HistoryMessage *m, **v;
-  int n = 0, i, cut, out = 0;
+  const struct HistoryMessage *m, **v, *edge = NULL;
+  int n = 0, i, k, cut, out = 0;
 
   if (!peer || !received || !ids || max <= 0)
     return 0;
   for (m = peer; m; m = m->next)
     n++;
+  for (m = local; m; m = m->next)
+    n++;
   v = (const struct HistoryMessage **)MyMalloc((size_t)n * sizeof(*v));
-  for (n = 0, m = peer; m; m = m->next) {
-    if (m->is_context || has_msgid(local, m->msgid)
+  /* Every row, ours and the peers', in the merge's order, each msgid
+   * once: where the page's limit will cut it. */
+  n = 0;
+  for (m = peer; m; m = m->next)
+    if (!m->is_context)
+      v[n++] = m;
+  for (m = local; m; m = m->next)
+    if (!m->is_context)
+      v[n++] = m;
+  if (n > 1)
+    qsort(v, (size_t)n, sizeof(*v), hm_row_qcmp);
+  for (i = k = 0; i < n; i++)
+    if (k == 0 || strcmp(v[k - 1]->msgid, v[i]->msgid))
+      v[k++] = v[i];
+  n = k;
+  if (limit > 0 && n > limit)
+    edge = keep_oldest ? v[limit - 1] : v[n - limit];
+  /* The peers' rows on the page that are not ours (the same message under
+   * another msgid included: hm_find_dup) nor asked about already. */
+  for (i = k = 0; i < n; i++) {
+    m = v[i];
+    if (edge && (keep_oldest ? hm_row_cmp(m, edge) > 0 : hm_row_cmp(m, edge) < 0))
+      continue;
+    if (hm_find_dup((struct HistoryMessage *)local, m)
         || (listed && listed(m->msgid, lctx)))
       continue;
-    for (i = 0; i < n && strcmp(v[i]->msgid, m->msgid); i++)
-      ;
-    if (i == n)
-      v[n++] = m;
+    v[k++] = m;
   }
-  if (n > 0) {
-    qsort(v, (size_t)n, sizeof(*v), by_row_time);
-    cut = wanted_cut(v, n, received, rctx);
+  if (k > 0) {
+    cut = wanted_cut(v, k, received, rctx);
     for (i = 0; i <= cut && out < max; i++)
       ids[out++] = v[i]->msgid;
   }

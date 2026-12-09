@@ -91,7 +91,8 @@ void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
 }
 
 void debug(int level, const char *form, ...) {}
-int feature_int(enum Feature feat) { return 0; }
+static int timeout;               /**< FEAT_CHATHISTORY_TIMEOUT */
+int feature_int(enum Feature feat) { return feat == FEAT_CHATHISTORY_TIMEOUT ? timeout : 0; }
 static int children_on;           /**< FEAT_CHATHISTORY_FED_CHILDREN */
 int feature_bool(enum Feature feat)
 {
@@ -779,9 +780,42 @@ static void no_second_children_request_when_none_is_wanted(void **state)
     e_line(&hub, &store_y, REQID, NULL);
     assert_int_equal(nsent, 0);
     assert_int_equal(completions, 1);
-    req->k_second = 0;
-    req->context_only = 0;
+    free_fed_request(req);
+    request_starts();
   }
+}
+
+/** Round one settled by a departure, not an E: Y leaves owing its page,
+ * the request's timer is moved to now, and when it fires the peers' rows'
+ * children are still asked (of X: Y is gone), the timer moved to the
+ * request's own deadline; X's E then completes the page. */
+static void a_departure_that_ends_round_one_still_asks_for_children(void **state)
+{
+  struct Event ev;
+
+  a_page_with_a_peer_only_row();
+  timeout = 5;
+  req->start_time = CurrentTime;
+  e_line(&hub, &store_x, REQID, NULL);
+  e_line(&hub, &store_x, REQID "K", NULL);
+  clear_server_ad(&store_y);
+  assert_int_equal(timer_chgs, 1);
+  assert_int_equal(nsent, 0);
+
+  memset(&ev, 0, sizeof(ev));
+  ev.ev_type = ET_EXPIRE;
+  ev.ev_gen.gen_timer = &req->timer;
+  t_data(&req->timer) = req;
+  fed_timeout_callback(&ev);
+  assert_int_equal(nsent, 1);
+  assert_ptr_equal(sent_to[0], &store_x);
+  assert_string_equal(sent[0], "Q #chan K * 500 ABq1K CD * PABAAC 0 :P");
+  assert_int_equal(timer_chgs, 2);
+  assert_int_equal(timer_chg_to, CurrentTime + 5);
+  assert_int_equal(completions, 0);
+  e_line(&hub, &store_x, REQID "K", NULL);
+  assert_int_equal(completions, 1);
+  timeout = 0;
 }
 
 int main(void)
@@ -805,6 +839,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_query_for_a_store_gone_from_here_is_dropped, setup, teardown),
     cmocka_unit_test_setup_teardown(a_peer_only_row_s_children_are_asked_for, setup, teardown),
     cmocka_unit_test_setup_teardown(no_second_children_request_when_none_is_wanted, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_departure_that_ends_round_one_still_asks_for_children, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
