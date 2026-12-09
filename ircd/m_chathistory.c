@@ -1542,7 +1542,9 @@ static int absence_forget(struct StorageAbsence *a, time_t limit)
   return 1;
 }
 
-static void absence_open(int idx)
+/** Store @a idx is away from @a since (a SQUIT: now; one read back at
+ * boot: the last time it was linked, absence_adopt). */
+static void absence_open_since(int idx, time_t since)
 {
   struct StorageAbsence *a;
   time_t limit = stale_limit();
@@ -1570,8 +1572,63 @@ static void absence_open(int idx)
     a[MAX_ABSENCES - 2].start = a[MAX_ABSENCES - 1].start;
   /* Shift the oldest out, newest at [0]. */
   memmove(&a[1], &a[0], sizeof(a[0]) * (MAX_ABSENCES - 1));
-  a[0].start = CurrentTime;
+  a[0].start = since;
   a[0].end = 0;
+}
+
+static void absence_open(int idx)
+{
+  absence_open_since(idx, CurrentTime);
+}
+
+/** The absences read back at boot (H1): a store linked here before the
+ * restart, away from the last time it was (history_recv_store_each), whose
+ * numeric is not known until it links again.  Open until then: it makes
+ * pages over its time fan out, and partial, as an open absence in the
+ * table does, and is forgotten the same way past the stale-data limit.
+ * Its CH A S moves it into the table under its numeric (absence_adopt),
+ * where its return closes it. */
+struct BootAbsence {
+  struct BootAbsence *next;
+  char name[HOSTLEN + 1];
+  time_t since;
+};
+static struct BootAbsence *boot_absences;
+
+/** Boot: store @a name was last linked here at @a since (unix seconds).
+ * One past the stale-data limit is dropped where it is met
+ * (absence_overlap), as an open absence in the table is. */
+static void chathistory_boot_absence(const char *name, time_t since)
+{
+  struct BootAbsence *b;
+
+  if (!name || !name[0])
+    return;
+  b = (struct BootAbsence *)MyCalloc(1, sizeof(*b));
+  ircd_strncpy(b->name, name, sizeof(b->name));
+  b->since = since;
+  b->next = boot_absences;
+  boot_absences = b;
+}
+
+void chathistory_boot_absences(void)
+{
+  history_recv_store_each(chathistory_boot_absence);
+}
+
+/** Store @a name advertises as @a idx: its absence read back at boot, if
+ * any, is the table's now. */
+static void absence_adopt(int idx, const char *name)
+{
+  struct BootAbsence **pp, *b;
+
+  for (pp = &boot_absences; (b = *pp); pp = &b->next)
+    if (!ircd_strcmp(b->name, name)) {
+      *pp = b->next;
+      absence_open_since(idx, b->since);
+      MyFree(b);
+      return;
+    }
 }
 
 static void absence_close(int idx)
@@ -1607,6 +1664,20 @@ static int absence_overlap(time_t lo, time_t hi, int *open_hit)
   if (hi == 0)
     hi = CurrentTime;
   *open_hit = 0;
+  {
+    struct BootAbsence **pp = &boot_absences, *b;
+
+    while ((b = *pp)) {
+      if (stale_absence_forgotten(b->since, 0, CurrentTime, limit)) {
+        *pp = b->next;   /* forgotten, as absence_forget drops one */
+        MyFree(b);
+        continue;
+      }
+      if (b->since <= hi)
+        any = *open_hit = 1;
+      pp = &b->next;
+    }
+  }
   for (idx = 0; idx < MAX_AD_SERVERS; idx++) {
     struct StorageAbsence *a = absences[idx];
     if (!a)
@@ -4454,8 +4525,10 @@ void clear_server_ad(struct Client *server)
   if (idx < 0)
     return;
   if (server_ads[idx] && server_ads[idx]->has_advertisement
-      && server_ads[idx]->is_storage_server)
+      && server_ads[idx]->is_storage_server) {
     absence_open(idx);   /* a known store is going away: remember it */
+    history_recv_store_down(cli_name(server));   /* and across a restart (H1) */
+  }
   rdx_retry_cancel(idx);   /* its catch-up waits for its next advertisement */
   if (server_ads[idx]) {
     /* Free channel array if present */
@@ -4557,7 +4630,12 @@ static int storage_peers_linked(void)
 
 static void ad_store_back(int idx)
 {
+  char yxx[4];
+  struct Client *server = FindNServer(inttobase64(yxx, idx, 2));
+
   absence_close(idx);   /* back: close its absence */
+  if (server && server != &me && IsServer(server))
+    history_recv_store_up(cli_name(server));   /* kept across a restart (H1) */
   rdx_retry_reset(idx);   /* the kick below is the attempt (I-3) */
   redact_catchup_kick((unsigned int)idx);   /* what did we miss while it was away? */
   /* The first one after boot: this server receives the network's traffic
@@ -9591,6 +9669,9 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
       ch_ad_letters(parc >= 5 ? parv[4] : NULL, ad->letters, sizeof(ad->letters));
       ad->features = ch_ad_features(ad->letters);
       ad->last_update = CurrentTime;
+      /* Known here before a restart: away from the last time it was linked,
+       * now under its numeric, until it is back (H1). */
+      absence_adopt(server_ad_index(sptr), cli_name(sptr));
       /* Back -- but not caught up until the burst that carries its state
        * here has ended.  A store sends CH A S when OUR end of burst reaches
        * it, ungated; when it (or any server on the path to it) has gated

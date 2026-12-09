@@ -43,6 +43,9 @@ extern void chathistory_report_ads(struct Client *to, const struct StatDesc *sd,
                                    char *param);
 extern void chathistory_reflood_ads(struct Client *newpeer);
 extern void chathistory_server_eob(struct Client *server);
+/** Boot, after history_recv_boot (H1): every storage peer linked here
+ * before the restart is away from the last time it was, until it is back. */
+extern void chathistory_boot_absences(void);
 extern int send_channel_advertisements(struct Client *cptr);
 extern void broadcast_channel_advertisement(const char *channel);
 extern void chathistory_init_callbacks(void);

@@ -3561,6 +3561,26 @@ static const char recv_peer_key[] = "\0recv_peer";
 static uint64_t recv_peer_ms;           /**< the row's value (0: none) */
 static int recv_peers_now;              /**< storage peers linked right now */
 
+/** One row per storage peer (H1): the last time (epoch ms, 8 bytes LE) that
+ * store was linked and caught up here, under "\0recv_store:" and its name
+ * folded to lower case -- a meta row as the others (no channel key can meet
+ * it, the casefold migration leaves it, the boot walk skips it).  Written
+ * when the store is back (history_recv_store_up), with every heartbeat
+ * while it stays, and when it goes (history_recv_store_down); read at boot
+ * (history_recv_store_each), where each one is an absence from that time
+ * until the store is back, and one past the stale-data limit is deleted.
+ * The absence table lives in memory; this is what a restart keeps of it. */
+static const char recv_store_prefix[] = "\0recv_store:";
+#define RECV_STORE_PLEN (sizeof(recv_store_prefix) - 1)
+#define RECV_STORE_KMAX (RECV_STORE_PLEN + HOSTLEN)
+
+/** The stores linked and caught up here now: the heartbeat's rows. */
+struct RecvStore {
+  struct RecvStore *next;
+  char name[HOSTLEN + 1];
+};
+static struct RecvStore *recv_stores;
+
 /** The heartbeat's period: ircd.c's minute timer (presence_alive_callback). */
 #define RECV_ALIVE_PERIOD_MS 60000LL
 /** How far a stored mark may legitimately pass the stored heartbeat (R42):
@@ -3685,6 +3705,138 @@ static void recv_floor_write(void)
   db_writebatch_destroy(wb);
 }
 
+/** Store @a name's row key (recv_store_prefix, the name in lower case)
+ * into @a key.  @return Its length. */
+static size_t recv_store_key(char key[RECV_STORE_KMAX], const char *name)
+{
+  size_t n = RECV_STORE_PLEN;
+
+  memcpy(key, recv_store_prefix, RECV_STORE_PLEN);
+  for (; *name && n < RECV_STORE_KMAX; name++)
+    key[n++] = ToLower(*name);
+  return n;
+}
+
+/** Stage every linked store's row as @a v (8 bytes) on @a wb. */
+static int recv_stores_stage(struct db_writebatch *wb, const unsigned char v[8])
+{
+  struct RecvStore *s;
+  char key[RECV_STORE_KMAX];
+  int rc = DB_OK;
+
+  for (s = recv_stores; s && rc == DB_OK; s = s->next)
+    rc = db_writebatch_put(wb, history_cf_recv, key, recv_store_key(key, s->name),
+                           v, 8);
+  return rc;
+}
+
+/** Write store @a name's row alone, as now; @a what for the log. */
+static void recv_store_write(const char *name, const char *what)
+{
+  unsigned char v[8];
+  char key[RECV_STORE_KMAX];
+  struct db_writebatch *wb;
+  int rc;
+
+  if (!history_available || !history_cf_recv)
+    return;
+  rcv_ms_pack((int64_t)history_recv_now_ms(), v);
+  wb = db_writebatch_new(history_db_env);
+  rc = wb ? db_writebatch_put(wb, history_cf_recv, key, recv_store_key(key, name),
+                              v, sizeof v) : DB_ERR_MEMORY;
+  if (rc == DB_OK)
+    rc = db_writebatch_commit(wb, /*sync_durably=*/0);
+  if (rc != DB_OK)
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "history: storage peer %s's last-linked time not stored at %s: "
+              "%s; a restart before the next heartbeat takes it as away from "
+              "the time stored before", name, what, db_strerror(rc));
+  if (wb)
+    db_writebatch_destroy(wb);
+}
+
+void history_recv_store_up(const char *name)
+{
+  struct RecvStore *s;
+
+  for (s = recv_stores; s; s = s->next)
+    if (!ircd_strcmp(s->name, name))
+      break;
+  if (!s) {
+    s = (struct RecvStore *)MyCalloc(1, sizeof(*s));
+    ircd_strncpy(s->name, name, sizeof(s->name));
+    s->next = recv_stores;
+    recv_stores = s;
+  }
+  recv_store_write(name, "its return");
+}
+
+void history_recv_store_down(const char *name)
+{
+  struct RecvStore **pp, *s;
+
+  for (pp = &recv_stores; (s = *pp); pp = &s->next)
+    if (!ircd_strcmp(s->name, name)) {
+      *pp = s->next;
+      MyFree(s);
+      recv_store_write(name, "its leaving");   /* away from now */
+      return;
+    }
+}
+
+void history_recv_store_each(void (*cb)(const char *name, time_t since))
+{
+  struct db_iter *it;
+  struct db_writebatch *wb;
+  time_t now = (time_t)(history_recv_now_ms() / 1000ULL);
+  int rc;
+
+  if (!history_available || !history_cf_recv)
+    return;
+  it = db_iter_open(history_db_env, history_cf_recv, NULL);
+  wb = it ? db_writebatch_new(history_db_env) : NULL;
+  if (!it || !wb) {
+    if (it)
+      db_iter_close(it);
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "history: storage peers' last-linked times not read (no "
+              "iterator or batch); none is taken as away until it leaves");
+    return;
+  }
+  rc = db_iter_seek(it, recv_store_prefix, RECV_STORE_PLEN);
+  while (rc == DB_OK && db_iter_valid(it)) {
+    size_t kl = 0, vl = 0;
+    const char *k = (const char *)db_iter_key(it, &kl);
+    const void *v = db_iter_value(it, &vl);
+    char name[HOSTLEN + 1];
+    int64_t ms = 0;
+
+    if (!k || kl < RECV_STORE_PLEN || memcmp(k, recv_store_prefix, RECV_STORE_PLEN))
+      break;
+    if (kl == RECV_STORE_PLEN || kl > RECV_STORE_KMAX || !v
+        || rcv_ms_unpack((const unsigned char *)v, vl, &ms) != 0 || ms <= 0
+        || stale_absence_forgotten((time_t)(ms / 1000LL), 0, now, stale_limit()))
+      rc = db_writebatch_del(wb, history_cf_recv, k, kl);   /* forgotten */
+    else {
+      memcpy(name, k + RECV_STORE_PLEN, kl - RECV_STORE_PLEN);
+      name[kl - RECV_STORE_PLEN] = '\0';
+      cb(name, (time_t)(ms / 1000LL));
+    }
+    if (rc == DB_OK)
+      (void)db_iter_next(it);
+  }
+  if (rc == DB_NOTFOUND)
+    rc = DB_OK;
+  db_iter_close(it);
+  if (rc == DB_OK && db_writebatch_count(wb) > 0)
+    rc = db_writebatch_commit(wb, /*sync_durably=*/0);
+  db_writebatch_destroy(wb);
+  if (rc != DB_OK)
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "history: forgotten storage peers' last-linked times not "
+              "deleted: %s", db_strerror(rc));
+}
+
 /** Write the heartbeat (recv_alive_key) as now, and the high-water floor
  * (recv_floor_key, raised first to the floor as it is now) in the same
  * batch. */
@@ -3712,6 +3864,7 @@ static void recv_alive_write(void)
       && (recv_peers_now <= 0
           || db_writebatch_put(wb, history_cf_recv, recv_peer_key, RECV_PEER_KLEN,
                                v, sizeof v) == DB_OK)
+      && recv_stores_stage(wb, v) == DB_OK
       && db_writebatch_commit(wb, /*sync_durably=*/0) == DB_OK) {
     recv_floor_saved = hw;
     recv_floor_saved_at = (int64_t)CurrentTime * 1000LL;

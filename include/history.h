@@ -431,6 +431,22 @@ extern void history_recv_peers_linked(int n);
  * forgotten, as an open absence is). */
 extern int history_recv_peer_missing(void);
 
+/** H1: storage peer @a name is linked and caught up here (m_chathistory.c's
+ * ad_store_back): its meta row in recv_windows holds now, and moves with
+ * every heartbeat while it stays. */
+extern void history_recv_store_up(const char *name);
+
+/** H1: storage peer @a name, caught up here, is gone (clear_server_ad): its
+ * row holds now, the last time it was linked, and no longer moves.  A store
+ * not caught up (its burst still open) is left as it was. */
+extern void history_recv_store_down(const char *name);
+
+/** H1, boot: @a cb(name, since) for every storage peer the last runs had
+ * linked, @a since its last-linked time (unix seconds): it is away from
+ * then until it is back.  A row past the stale-data limit (STALE_AFTER) is
+ * deleted instead: that store is forgotten, as an open absence is. */
+extern void history_recv_store_each(void (*cb)(const char *name, time_t since));
+
 /** @a chptr took another incarnation's TS -- it lost its TS in a burst
  * (m_burst.c's incarnation prune), arrived new in a burst, or a CREATE,
  * JOIN or MODE moved it: the history of that incarnation was never received

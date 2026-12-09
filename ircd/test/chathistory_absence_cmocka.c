@@ -116,6 +116,12 @@ static int teardown(void **state)
       MyFree(absences[i]);
       absences[i] = NULL;
     }
+  while (boot_absences) {
+    struct BootAbsence *b = boot_absences;
+
+    boot_absences = b->next;
+    MyFree(b);
+  }
   return 0;
 }
 
@@ -254,6 +260,46 @@ static void only_the_forgotten_absence_goes(void **state)
   assert_false(store_away_now());
 }
 
+/* ---- absences across a restart (H1) ---- */
+
+/** A store linked before the restart is away from its last-linked time
+ * until it advertises again: a page over that time is partial and fans
+ * out.  Its CH A S makes the absence its numeric's, and its return closes
+ * it, whatever case its name came back in. */
+static void a_store_known_before_the_restart_is_away_until_it_is_back(void **state)
+{
+  int open_hit;
+
+  chathistory_boot_absence("c.test", T0 - 3600);
+  assert_true(store_away_now());
+  assert_true(overlaps(T0 - 600, T0 - 300, &open_hit));
+  assert_true(open_hit);
+  assert_false(overlaps(T0 - 7200, T0 - 3601, &open_hit));
+  absence_adopt(SERVER, "C.test");
+  absence_close(SERVER);
+  assert_false(store_away_now());
+  assert_true(overlaps(T0 - 600, T0 - 300, &open_hit));
+  assert_false(open_hit);
+  absence_adopt(SERVER + 1, "c.test");            /* adopted once */
+  assert_null(absences[SERVER + 1]);
+}
+
+/** A store unknown before the restart, or one whose last-linked time is
+ * past the stale-data limit, brings no absence. */
+static void a_store_not_known_or_forgotten_brings_none(void **state)
+{
+  int open_hit;
+
+  chathistory_boot_absence("old.test", T0 - 15 * DAY);
+  assert_false(store_away_now());
+  absence_adopt(SERVER, "new.test");
+  assert_null(absences[SERVER]);
+  chathistory_boot_absence("c.test", T0 - 60);
+  CurrentTime = T0 + 14 * DAY;                    /* 60 s past the limit */
+  assert_false(store_away_now());
+  assert_false(overlaps(0, 0, &open_hit));
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -265,6 +311,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_closed_absence_keeps_its_own_rule, setup, teardown),
     cmocka_unit_test_setup_teardown(a_new_absence_after_a_forgotten_one_starts_now, setup, teardown),
     cmocka_unit_test_setup_teardown(only_the_forgotten_absence_goes, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_store_known_before_the_restart_is_away_until_it_is_back, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_store_not_known_or_forgotten_brings_none, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

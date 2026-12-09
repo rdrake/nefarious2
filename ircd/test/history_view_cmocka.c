@@ -763,6 +763,77 @@ static void the_storage_peer_mark_is_forgotten_after_the_limit(void **state)
   stale_after = 1209600;
 }
 
+/** H1: each storage peer's last-linked time outlives a restart.  It moves
+ * with the heartbeat while the store is linked, stops when it goes, is
+ * read back under its name folded to lower case, and one past the
+ * stale-data limit is deleted at the read instead. */
+static int seen_n;
+static char seen_name[4][HOSTLEN + 1];
+static time_t seen_since[4];
+
+static void seen_store(const char *name, time_t since)
+{
+  if (seen_n < 4) {
+    ircd_strncpy(seen_name[seen_n], name, sizeof(seen_name[0]));
+    seen_since[seen_n++] = since;
+  }
+}
+
+static time_t seen_of(const char *name)
+{
+  int i;
+  for (i = 0; i < seen_n; i++)
+    if (!strcmp(seen_name[i], name))
+      return seen_since[i];
+  return 0;
+}
+
+static void each_storage_peer_is_kept_from_the_last_time_it_was_linked(void **state)
+{
+  const time_t t0 = 1700000000;
+  const time_t limit = 14 * 86400;
+
+  (void)state;
+  stale_after = (int)limit;
+  test_hlc.physical_ms = (uint64_t)t0 * 1000ULL;
+  CurrentTime = t0;
+  history_recv_store_up("Store.C");
+  history_recv_store_up("b.net");
+  history_recv_store_down("nobody");          /* not linked: nothing */
+
+  test_hlc.physical_ms += 100000;  CurrentTime += 100;
+  history_recv_alive_tick();                  /* both move */
+  history_recv_store_down("store.c");         /* C goes: away from now */
+  test_hlc.physical_ms += 200000;  CurrentTime += 200;
+  history_recv_alive_tick();                  /* b moves, C stays */
+
+  /* A restart. */
+  history_shutdown();
+  assert_int_equal(history_init(store_dir), 0);
+  seen_n = 0;
+  history_recv_store_each(seen_store);
+  assert_int_equal(seen_n, 2);
+  assert_int_equal(seen_of("store.c"), t0 + 100);
+  assert_int_equal(seen_of("b.net"), t0 + 300);
+
+  /* Past the limit for C, not for b: C's row is deleted. */
+  test_hlc.physical_ms = (uint64_t)(t0 + 100 + limit + 1) * 1000ULL;
+  CurrentTime = t0 + 100 + limit + 1;
+  seen_n = 0;
+  history_recv_store_each(seen_store);
+  assert_int_equal(seen_n, 1);
+  assert_int_equal(seen_of("b.net"), t0 + 300);
+  test_hlc.physical_ms = (uint64_t)t0 * 1000ULL;   /* C would be fresh again */
+  CurrentTime = t0;
+  seen_n = 0;
+  history_recv_store_each(seen_store);
+  assert_int_equal(seen_n, 1);
+  assert_int_equal(seen_of("store.c"), 0);
+
+  history_recv_store_down("b.net");
+  stale_after = 1209600;
+}
+
 /* ------------------------------------------------------------------ */
 /* A server MODE re-dates a channel: its rows follow                   */
 /* ------------------------------------------------------------------ */
@@ -922,6 +993,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(the_store_closes_after_the_walks_under_way,
                                     case_setup, case_teardown),
     cmocka_unit_test_setup_teardown(the_storage_peer_mark_is_forgotten_after_the_limit,
+                                    case_setup, case_teardown),
+    cmocka_unit_test_setup_teardown(each_storage_peer_is_kept_from_the_last_time_it_was_linked,
                                     case_setup, case_teardown),
     cmocka_unit_test_setup_teardown(a_restamp_moves_only_that_incarnations_rows,
                                     case_setup, case_teardown),

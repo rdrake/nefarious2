@@ -1360,6 +1360,7 @@ int main(int argc, char **argv) {
      * build that keeps them was running.  Nothing opens again until the
      * first storage peer's burst has ended. */
     history_recv_boot();
+    chathistory_boot_absences();
   }
 #endif
 
