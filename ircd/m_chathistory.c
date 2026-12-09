@@ -8438,7 +8438,8 @@ static int fed_children_answer(struct Client *to, const char *target, const char
   }
   if (!stubs)
     return 0;
-  history_attach_context(target, stubs);
+  /* Read no more than may be sent (H10): every REDACT, and @a cap others. */
+  history_attach_context_max(target, stubs, HISTORY_CTX_PER_PARENT, cap);
   skip_redacted_context(target, &stubs, 0);
   /* A REDACT child is never dropped -- not for the requester's type mask
    * (a client without draft/message-redaction: the requester's own replay
