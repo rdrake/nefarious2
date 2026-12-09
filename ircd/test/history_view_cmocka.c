@@ -763,6 +763,79 @@ static void the_storage_peer_mark_is_forgotten_after_the_limit(void **state)
   stale_after = 1209600;
 }
 
+/** H1: each storage peer's absences outlive a restart, read back by name
+ * as they were put -- whether it was linked, and its intervals -- with the
+ * last time the run was up; none at all deletes the row. */
+static int seen_n, seen_ivn[4];
+static time_t seen_linked[4];
+static char seen_name[4][HOSTLEN + 1];
+static int64_t seen_iv[4][2 * HISTORY_ABSENCES_MAX];
+static time_t seen_alive;
+
+static void seen_store(const char *name, time_t linked, const int64_t *iv, int n, time_t alive)
+{
+  if (seen_n < 4) {
+    ircd_strncpy(seen_name[seen_n], name, sizeof(seen_name[0]));
+    seen_linked[seen_n] = linked;
+    seen_ivn[seen_n] = n;
+    memcpy(seen_iv[seen_n], iv, sizeof(int64_t) * 2 * (size_t)n);
+    seen_n++;
+  }
+  seen_alive = alive;
+}
+
+static int seen_of(const char *name)
+{
+  int i;
+  for (i = 0; i < seen_n; i++)
+    if (!strcmp(seen_name[i], name))
+      return i;
+  return -1;
+}
+
+static void each_storage_peers_absences_outlive_a_restart(void **state)
+{
+  const int64_t c_iv[4] = { 1700000000, 1700003600, 1700007000, 0 };
+  int i;
+
+  (void)state;
+  test_hlc.physical_ms = 1700009000000ULL;
+  CurrentTime = 1700009000;
+  assert_int_equal(history_recv_absences_put("Store.C", 0, c_iv, 2), 0);
+  assert_int_equal(history_recv_absences_put("b.net", 1700008000, NULL, 0), 0);
+  assert_int_equal(history_recv_absences_put("d.net", 1700008500, c_iv, 1), 0);
+  assert_int_equal(history_recv_absences_put("gone.net", 1700008000, NULL, 0), 0);
+  assert_int_equal(history_recv_absences_put("gone.net", 0, NULL, 0), 0);  /* deleted */
+  history_recv_alive_tick();
+  /* Held (an absence not stored), the heartbeat stays put. */
+  history_recv_alive_hold(1);
+  test_hlc.physical_ms = 1700009500000ULL;
+  CurrentTime = 1700009500;
+  history_recv_alive_tick();
+
+  history_shutdown();                      /* still held: its last one too */
+  history_recv_alive_hold(0);
+  assert_int_equal(history_init(store_dir), 0);
+  seen_n = 0;
+  history_recv_absences_each(seen_store);
+  assert_int_equal(seen_n, 3);
+  assert_int_equal(seen_alive, 1700009000);
+  i = seen_of("store.c");
+  assert_true(i >= 0);
+  assert_false(seen_linked[i]);
+  assert_int_equal(seen_ivn[i], 2);
+  assert_memory_equal(seen_iv[i], c_iv, sizeof c_iv);
+  i = seen_of("b.net");
+  assert_true(i >= 0);
+  assert_int_equal(seen_linked[i], 1700008000);   /* since when, kept */
+  assert_int_equal(seen_ivn[i], 0);
+  i = seen_of("d.net");
+  assert_true(i >= 0);
+  assert_int_equal(seen_linked[i], 1700008500);
+  assert_int_equal(seen_ivn[i], 1);
+  assert_memory_equal(seen_iv[i], c_iv, 2 * sizeof c_iv[0]);
+}
+
 /* ------------------------------------------------------------------ */
 /* A server MODE re-dates a channel: its rows follow                   */
 /* ------------------------------------------------------------------ */
@@ -922,6 +995,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(the_store_closes_after_the_walks_under_way,
                                     case_setup, case_teardown),
     cmocka_unit_test_setup_teardown(the_storage_peer_mark_is_forgotten_after_the_limit,
+                                    case_setup, case_teardown),
+    cmocka_unit_test_setup_teardown(each_storage_peers_absences_outlive_a_restart,
                                     case_setup, case_teardown),
     cmocka_unit_test_setup_teardown(a_restamp_moves_only_that_incarnations_rows,
                                     case_setup, case_teardown),

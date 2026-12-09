@@ -431,6 +431,25 @@ extern void history_recv_peers_linked(int n);
  * forgotten, as an open absence is). */
 extern int history_recv_peer_missing(void);
 
+/** The most absence intervals kept per storage peer (m_chathistory.c). */
+#define HISTORY_ABSENCES_MAX 4
+
+/** H1: store storage peer @a name's absences as they are now -- whether it
+ * is linked and caught up here (@a linked), and @a n intervals in @a iv,
+ * start and end in turn (unix seconds; end 0: still away) -- in a meta row
+ * of recv_windows; none at all (not linked, no interval) deletes the row.
+ * @return 0, or -1 when not stored (the caller tries again). */
+extern int history_recv_absences_put(const char *name, time_t linked,
+                                     const int64_t *iv, int n);
+
+/** H1, boot: @a cb for every storage peer's absence row (@a linked: since
+ * when it was linked, 0: it was not), with the last time the last run was
+ * up (@a alive, unix seconds; 0: unknown).
+ * @return 0, or -1 when not every row could be read. */
+extern int history_recv_absences_each(void (*cb)(const char *name, time_t linked,
+                                                 const int64_t *iv, int n,
+                                                 time_t alive));
+
 /** @a chptr took another incarnation's TS -- it lost its TS in a burst
  * (m_burst.c's incarnation prune), arrived new in a burst, or a CREATE,
  * JOIN or MODE moved it: the history of that incarnation was never received
@@ -486,6 +505,12 @@ extern void history_recv_boot(void);
 /** The receive windows' heartbeat (a meta row in recv_windows): ircd.c's
  * minute timer, and history_shutdown. */
 extern void history_recv_alive_tick(void);
+
+/** H1: hold the heartbeat where it is (@a held) or let it move again.
+ * Held while a store's absence is not stored as it is: a restart then
+ * opens a store the disk still has linked at the heartbeat, which must not
+ * have moved past the time it left. */
+extern void history_recv_alive_hold(int held);
 
 /** STATS chathistory: "Federation: started N (unreceived N, short N,
  * absence N, context N), slot misses N, window misses N" (m_chathistory.c;
