@@ -202,6 +202,39 @@ extern int metadata_session_addressable(struct Client *target);
 extern int metadata_client_write(struct Client *src, struct Client *target,
                                  const char *key, const char *value, int vis);
 
+/** Send a CLEAR's floor (M4): "=<acct> <stamp> $cleared D" for an account,
+ * "%<#chan> <stamp> $cleared D" for a channel, to @a one alone or (NULL)
+ * to every IRCv3-aware link.  Only with METADATA_SEND_CLEAR_FLOOR: a
+ * release that receives it comes first, as an older receiver drops the
+ * row (md_wire_key_valid() refuses '$') without relaying it.
+ * @param[in] sigil '=' for an account, '%' for a channel.
+ */
+extern void mdsync_floor_send(struct Client *one, char sigil,
+                              const char *target, const struct md_stamp *st);
+
+/** A CLEAR floor row from @a cptr, attributed to @a sptr (M4): raise this
+ * server's floor for @a target to @a st, and relay it to every other
+ * IRCv3-aware link when it raised (or when this server keeps no floor
+ * for it: no store, no such channel), whatever METADATA_SEND_CLEAR_FLOOR
+ * says; then sweep the rows it converts (mdsync_floor_sweep()).  A floor
+ * already there or higher stops here.
+ * @return 1 relayed, 0 stopped here.
+ */
+extern int mdsync_floor_receive(struct Client *cptr, struct Client *sptr,
+                                char sigil, const char *target,
+                                const struct md_stamp *st);
+
+/** A floor raised from the wire (M4): the rows of @a target this server
+ * already holds that it converts (live clearable keys written before the
+ * CLEAR, md_floor_converts()) become tombstones at it, as such a row
+ * arriving later would, and this server's clients are told.  Not sent:
+ * every server the floor reaches sweeps its own, and one that sends the
+ * stale row later gets the tombstone back from the receiver's
+ * conversion.
+ * @param[in] sigil '=' for an account, '%' for a channel.
+ */
+extern void mdsync_floor_sweep(char sigil, const char *target);
+
 /** Answer a hop-local "MD ?" pull request from @a link: for each of the
  * @a n account names in @a accounts, send every stored version (live row
  * or tombstone, up to 128) via metadata_emit_versioned(&me, link, NULL,
