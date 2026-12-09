@@ -544,6 +544,30 @@ static void test_rcv_pm_leg_may_federate(void **state)
   assert_int_equal(rcv_pm_leg_may_federate(0, 0, 0), 0);
 }
 
+/* A catch-up leg asks only while more than the reserve is free; else it
+ * waits for a slot, up to the bound from its first wait, and then goes
+ * with its local rows. */
+static void test_rcv_catchup_leg_slot(void **state)
+{
+  const int64_t now = 1700000000;
+  (void)state;
+
+  /* More than the reserve free: ask, waited or not, past the bound or not. */
+  assert_int_equal(rcv_catchup_leg_slot(17, 16, 0, now, 5), RCV_LEG_ASK);
+  assert_int_equal(rcv_catchup_leg_slot(64, 16, now - 3, now, 5), RCV_LEG_ASK);
+  assert_int_equal(rcv_catchup_leg_slot(17, 16, now - 60, now, 5), RCV_LEG_ASK);
+  /* The reserve alone (or less) free: wait, the first time and under the
+   * bound. */
+  assert_int_equal(rcv_catchup_leg_slot(16, 16, 0, now, 5), RCV_LEG_WAIT);
+  assert_int_equal(rcv_catchup_leg_slot(0, 16, 0, now, 5), RCV_LEG_WAIT);
+  assert_int_equal(rcv_catchup_leg_slot(16, 16, now - 4, now, 5), RCV_LEG_WAIT);
+  /* The bound reached or passed: the local rows. */
+  assert_int_equal(rcv_catchup_leg_slot(16, 16, now - 5, now, 5), RCV_LEG_LOCAL);
+  assert_int_equal(rcv_catchup_leg_slot(3, 16, now - 60, now, 5), RCV_LEG_LOCAL);
+  /* A bound of 0 never waits. */
+  assert_int_equal(rcv_catchup_leg_slot(16, 16, 0, now, 0), RCV_LEG_LOCAL);
+}
+
 /* A window may start at the channel's creation only when this very join
  * created it (created this second), its one member's session is all that is
  * there, and the storage rule has held since the creation (R43): a channel
@@ -590,6 +614,7 @@ int main(void)
     cmocka_unit_test(test_rcv_store_open),
     cmocka_unit_test(test_rcv_forward_wanted),
     cmocka_unit_test(test_rcv_pm_leg_may_federate),
+    cmocka_unit_test(test_rcv_catchup_leg_slot),
     cmocka_unit_test(test_rcv_creation_start_ok),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);

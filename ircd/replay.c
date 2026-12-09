@@ -40,6 +40,7 @@
 #include "history.h"
 #include "ircd.h"
 #include "ircd_alloc.h"
+#include "ircd_events.h"
 #include "ircd_features.h"
 #include "ircd_relay.h"
 #include "ircd_snprintf.h"
@@ -48,6 +49,7 @@
 #include "metadata.h"
 #include "msg.h"
 #include "msgq.h"
+#include "numnicks.h"
 #include "s_bsd.h"
 #include "send.h"
 
@@ -775,6 +777,129 @@ static int replay_send_messages(struct Client *sptr, struct ReplayState *rs)
  * new one started, finds nobody waiting for it. */
 static unsigned long replay_leg_counter;
 
+/* ---- catch-up legs waiting for a request slot (REPLAY_LEG_DEFERRED) ---- */
+/* A leg that would take a federation request slot from the reserve waits */
+/* (chathistory_catchup_slot).  Its client is queued here by numeric, and  */
+/* one timer looks at the queue: at once when a slot frees, else when the  */
+/* oldest wait runs out.  An entry whose client is gone, or whose catch-up */
+/* no longer waits (cancelled, replaced), is dropped when it is reached.   */
+
+struct SlotWaiter {
+  struct SlotWaiter *next;
+  char yxx[6];        /**< the client's numeric */
+  time_t deadline;    /**< its wait runs out (CHATHISTORY_TIMEOUT after the first) */
+};
+static struct SlotWaiter *slot_waiters;
+static struct Timer slot_timer;
+static int slot_timer_armed;   /**< queued, or in its expiry */
+static int slot_timer_in_cb;   /**< in its expiry: a change re-queues it */
+static int slot_freed_in_cb;   /**< a slot freed during its expiry */
+
+static void slot_timer_cb(struct Event *ev);
+
+/** Look at the queue at @a when, or sooner if the timer is set sooner. */
+static void slot_timer_at(time_t when)
+{
+  if (!slot_timer_armed) {
+    timer_add(timer_init(&slot_timer), slot_timer_cb, NULL, TT_ABSOLUTE, when);
+    slot_timer_armed = 1;
+  } else if (slot_timer_in_cb || when < t_value(&slot_timer))
+    timer_chg(&slot_timer, TT_ABSOLUTE, when);
+}
+
+/** The catch-up state of @a sptr waiting for a slot: the active one, or one
+ * suspended behind an on-demand page; NULL for none. */
+static struct ReplayState *slot_waiting_state(struct Client *sptr)
+{
+  struct ReplayState *rs;
+
+  if (!sptr || !MyConnect(sptr) || IsDead(sptr))
+    return NULL;
+  for (rs = cli_replay(sptr); rs; rs = rs->resume)
+    if (rs->leg_pending && rs->leg_seq == 0)
+      return rs;
+  return NULL;
+}
+
+/** The current leg of @a rs waits for a slot: hold the catch-up and queue
+ * the client. */
+static void slot_wait(struct Client *sptr, struct ReplayState *rs)
+{
+  struct SlotWaiter *w = (struct SlotWaiter *)MyCalloc(1, sizeof(*w));
+  struct SlotWaiter **tp = &slot_waiters;
+
+  if (!rs->slot_wait_since)
+    rs->slot_wait_since = CurrentTime;
+  rs->leg_pending = 1;
+  rs->leg_seq = 0;
+  ircd_snprintf(0, w->yxx, sizeof(w->yxx), "%s%s",
+                cli_yxx(cli_user(sptr)->server), cli_yxx(sptr));
+  w->deadline = rs->slot_wait_since + feature_int(FEAT_CHATHISTORY_TIMEOUT);
+  while (*tp)
+    tp = &(*tp)->next;
+  *tp = w;
+  slot_timer_at(w->deadline);
+}
+
+void replay_fed_slot_freed(void)
+{
+  if (slot_timer_in_cb)
+    slot_freed_in_cb = 1;   /* looked at again once this pass is over */
+  else if (slot_waiters)
+    slot_timer_at(CurrentTime);
+}
+
+static void slot_timer_cb(struct Event *ev)
+{
+  struct SlotWaiter *w, *keep = NULL, **kt = &keep;
+  time_t next = 0;
+
+  if (ev_type(ev) == ET_DESTROY) {
+    slot_timer_armed = 0;
+    return;
+  }
+  if (ev_type(ev) != ET_EXPIRE)
+    return;
+
+  /* Taken off the queue first: a leg that waits again is queued anew. */
+  slot_timer_in_cb = 1;
+  slot_freed_in_cb = 0;
+  w = slot_waiters;
+  slot_waiters = NULL;
+  while (w) {
+    struct SlotWaiter *n = w->next;
+    struct Client *sptr = findNUser(w->yxx);
+    struct ReplayState *rs = slot_waiting_state(sptr);
+
+    if (rs && chathistory_catchup_slot(rs->slot_wait_since) == RCV_LEG_WAIT) {
+      w->next = NULL;   /* still no slot for it: keeps its place */
+      *kt = w;
+      kt = &w->next;
+      w = n;
+      continue;
+    }
+    MyFree(w);
+    if (rs) {
+      /* Asked again when it goes on: the leg is read anew. */
+      rs->leg_pending = 0;
+      if (rs == cli_replay(sptr)) {
+        update_write(sptr);
+        replay_continue(sptr);
+      }
+    }
+    w = n;
+  }
+  /* The ones still waiting go ahead of any queued meanwhile. */
+  *kt = slot_waiters;
+  slot_waiters = keep;
+  for (w = slot_waiters; w; w = w->next)
+    if (!next || w->deadline < next)
+      next = w->deadline;
+  if (next)
+    slot_timer_at(slot_freed_in_cb ? CurrentTime : next);
+  slot_timer_in_cb = 0;
+}
+
 /** Advance to the next channel in a bouncer replay.
  * Queries history for each channel, skipping channels with no missed messages.
  * @return 1 if a new batch was started, 0 if channels exhausted, -1 when a
@@ -831,7 +956,13 @@ static int replay_next_channel(struct Client *sptr, struct ReplayState *rs)
 
       count = chathistory_replay_leg(sptr, channame, rs->replay_limit,
                                      chan_since, rs->since_msgid, seq, 1,
-                                     &messages, &flags);
+                                     rs->slot_wait_since, &messages, &flags);
+      if (count == REPLAY_LEG_DEFERRED) {
+        rs->chan_index--;   /* this channel again, when a slot frees */
+        slot_wait(sptr, rs);
+        return -1;
+      }
+      rs->slot_wait_since = 0;
       if (count == REPLAY_LEG_PENDING) {
         rs->leg_pending = 1;
         rs->leg_seq = seq;
@@ -889,7 +1020,13 @@ static int replay_next_pm(struct Client *sptr, struct ReplayState *rs)
                                      rcv_pm_leg_may_federate(rs->pm_fed_legs,
                                                              REPLAY_PM_FED_LEGS_MAX,
                                                              rs->pm_fed_timed_out),
-                                     &messages, &flags);
+                                     rs->slot_wait_since, &messages, &flags);
+      if (count == REPLAY_LEG_DEFERRED) {
+        rs->pm_cursor = tgt;   /* this pair again, when a slot frees */
+        slot_wait(sptr, rs);
+        return -1;
+      }
+      rs->slot_wait_since = 0;
       if (count == REPLAY_LEG_PENDING) {
         rs->leg_pending = 1;
         rs->leg_seq = seq;

@@ -194,6 +194,18 @@ extern int rcv_forward_wanted(int ours, int local_interest);
  * @return 1 to ask, 0 for the local rows only. */
 extern int rcv_pm_leg_may_federate(int fed_legs, int max, int timed_out);
 
+/** What a bouncer catch-up leg that wants the other stores does about a
+ * request slot.  It leaves @a reserve slots free for on-demand pages, as
+ * SEARCH's parts and REDACT lookups do (hm_fed_slots_admit): with more than
+ * that free (@a free_slots) it asks; else it waits for one to free, but no
+ * longer than @a bound seconds since it first waited (@a waiting_since, 0
+ * for not yet; @a now is the time), after which it goes with its local
+ * rows, partial.
+ * @return RCV_LEG_ASK, RCV_LEG_WAIT or RCV_LEG_LOCAL. */
+enum { RCV_LEG_LOCAL = -1, RCV_LEG_WAIT = 0, RCV_LEG_ASK = 1 };
+extern int rcv_catchup_leg_slot(int free_slots, int reserve, int64_t waiting_since,
+                                int64_t now, int bound);
+
 /** May a receive window opening now start at the channel's creation?  Only
  * when this very join created it (@a creation_s, unix seconds, is set and
  * not before @a now_s), its one member's session is all that is there

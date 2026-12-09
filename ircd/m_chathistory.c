@@ -36,6 +36,7 @@
 #include "chathistory.h"
 #include "chathistory_ephemeral.h"
 #include "chathistory_merge.h"
+#include "chathistory_recv.h"
 #include "chathistory_presence.h"
 #include "chathistory_ref.h"
 #include "client.h"
@@ -2906,6 +2907,17 @@ static int fed_requests_of(struct Client *sptr,
   return n;
 }
 
+/** The federation request slots free now. */
+static int fed_free_slots(void)
+{
+  int i, n = 0;
+
+  for (i = 0; i < MAX_FED_REQUESTS; i++)
+    if (!fed_requests[i])
+      n++;
+  return n;
+}
+
 /** Counter for generating unique request IDs */
 static unsigned long fed_reqid_counter = 0;
 
@@ -5763,6 +5775,7 @@ static void free_fed_request(struct FedRequest *req)
   }
 
   MyFree(req);
+  replay_fed_slot_freed();   /* a catch-up leg waiting for a slot may go */
 }
 
 /** Add a message to the federated results list.  @a client_tags are the
@@ -7083,7 +7096,6 @@ int start_redact_fed_query(struct Client *sptr, struct Channel *chptr,
   char s2s_ref[HISTORY_MSGID_LEN + 2];  /* M<msgid>\0 */
   int i, server_count;
   struct DLink *lp;
-  int free_slots = 0;
 
   /* Check if federation is enabled */
   if (!feature_bool(FEAT_CHATHISTORY_FEDERATION))
@@ -7098,10 +7110,7 @@ int start_redact_fed_query(struct Client *sptr, struct Channel *chptr,
     return -1;
 
   /* Its own bound, and the reserve, as for SEARCH's parts. */
-  for (i = 0; i < MAX_FED_REQUESTS; i++)
-    if (!fed_requests[i])
-      free_slots++;
-  if (!hm_fed_slots_admit(free_slots, fed_requests_of(sptr, complete_redact_fed),
+  if (!hm_fed_slots_admit(fed_free_slots(), fed_requests_of(sptr, complete_redact_fed),
                           1, REDACT_FED_MAX, FED_SLOTS_RESERVE))
     return -2;
 
@@ -7513,9 +7522,15 @@ static void complete_replay_leg(struct FedRequest *req)
                   req->type_mask);
 }
 
+int chathistory_catchup_slot(time_t waiting_since)
+{
+  return rcv_catchup_leg_slot(fed_free_slots(), FED_SLOTS_RESERVE, waiting_since,
+                              CurrentTime, feature_int(FEAT_CHATHISTORY_TIMEOUT));
+}
+
 int chathistory_replay_leg(struct Client *sptr, const char *target, int limit,
                            const char *since_timestamp, const char *since_msgid,
-                           unsigned long seq, int may_federate,
+                           unsigned long seq, int may_federate, time_t slot_wait_since,
                            struct HistoryMessage **out, int *flags)
 {
   struct HistoryMessage *messages = NULL;
@@ -7553,9 +7568,19 @@ int chathistory_replay_leg(struct Client *sptr, const char *target, int limit,
   } else if (why) {
     char iso[64], ref[80];
     struct FedRequest *req = NULL;
-    int missed = 1;
+    int missed = 1, slot = RCV_LEG_ASK;
 
-    if (history_unix_to_iso(since_timestamp, iso, sizeof(iso)) == 0) {
+    /* A catch-up leg leaves the reserve to on-demand pages: it waits for a
+     * slot (the caller asks again when one frees), and past the wait goes
+     * with its local rows, partial (rcv_catchup_leg_slot). */
+    if (feature_bool(FEAT_CHATHISTORY_FEDERATION) && count_storage_servers(target, 0) > 0)
+      slot = chathistory_catchup_slot(slot_wait_since);
+    if (slot == RCV_LEG_WAIT) {
+      history_free_messages(messages);
+      return REPLAY_LEG_DEFERRED;
+    }
+    if (slot == RCV_LEG_ASK
+        && history_unix_to_iso(since_timestamp, iso, sizeof(iso)) == 0) {
       ircd_snprintf(0, ref, sizeof(ref), "timestamp=%s", iso);
       req = start_fed_query_ex(sptr, target, target, "LATEST", ref, limit,
                                messages, count, 0, NULL, complete, /*own_label=*/0);
@@ -10143,7 +10168,7 @@ int m_search(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   {
     struct Membership *member;
     struct SearchAgg *agg;
-    int free_slots = 0, parts_left = SEARCH_FED_PARTS_MAX;
+    int free_slots, parts_left = SEARCH_FED_PARTS_MAX;
     int parts_wanted = 0, own_parts;
     time_t query_time = after_unix[0] ? (time_t)strtoul(after_unix, NULL, 10) : 0;
 
@@ -10162,10 +10187,7 @@ int m_search(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
         return 0;
       }
 
-    for (i = 0; i < MAX_FED_REQUESTS; i++) {
-      if (!fed_requests[i])
-        free_slots++;
-    }
+    free_slots = fed_free_slots();
     if (feature_bool(FEAT_CHATHISTORY_FEDERATION))
       for (member = cli_user(sptr)->channel;
            member && parts_wanted < SEARCH_FED_PARTS_MAX;

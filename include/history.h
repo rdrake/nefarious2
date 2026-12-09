@@ -997,16 +997,27 @@ extern void history_report_store_info(struct Client *to);
  * page that wants the eligible stores asks them (unless @a may_federate
  * is 0) and arrives later through replay_leg_done(@a sptr, @a seq, ...);
  * one that wants them and cannot ask is the local rows, REPLAY_PARTIAL
- * while a storage peer that may hold the rest is linked or away.
+ * while a storage peer that may hold the rest is linked or away.  One that
+ * would take a request slot from the reserve waits for a slot
+ * (REPLAY_LEG_DEFERRED, nothing kept): the caller asks again, with
+ * @a slot_wait_since the time of the first wait, when one frees
+ * (replay_fed_slot_freed), and past CHATHISTORY_TIMEOUT the leg is its
+ * local rows, partial.
  * @param[out] out Page rows (oldest first), NULL when empty; caller owns.
  * @param[out] flags REPLAY_COMPLETE / REPLAY_PARTIAL for the batch opener.
- * @return Row count (0 = nothing to replay), -1 on error, or
- *   REPLAY_LEG_PENDING. */
+ * @return Row count (0 = nothing to replay), -1 on error,
+ *   REPLAY_LEG_PENDING or REPLAY_LEG_DEFERRED. */
 extern int chathistory_replay_leg(struct Client *sptr, const char *target,
                                   int limit, const char *since_timestamp,
                                   const char *since_msgid, unsigned long seq,
-                                  int may_federate,
+                                  int may_federate, time_t slot_wait_since,
                                   struct HistoryMessage **out, int *flags);
+
+/** rcv_catchup_leg_slot for a catch-up leg that first waited for a request
+ * slot at @a waiting_since (0: it has not): the slots free now, the reserve
+ * on-demand pages keep, and CHATHISTORY_TIMEOUT as the longest wait.
+ * @return RCV_LEG_ASK, RCV_LEG_WAIT or RCV_LEG_LOCAL. */
+extern int chathistory_catchup_slot(time_t waiting_since);
 
 /** Free partial federation chunk reassembly buffers (CH B read responses and
  *  CH WB writes) that arrived from a server link that is now exiting, so they

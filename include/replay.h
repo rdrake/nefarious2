@@ -65,6 +65,10 @@ enum ReplayPhase {
 /** chathistory_replay_leg: the leg was federated; its page comes
  * through replay_leg_done (W5 Push F, I-2). */
 #define REPLAY_LEG_PENDING (-2)
+/** chathistory_replay_leg: the leg would have taken a request slot from
+ * the reserve; it waits for one (ReplayState.slot_wait_since) and is asked
+ * again when one frees (replay_fed_slot_freed). */
+#define REPLAY_LEG_DEFERRED (-3)
 
 struct ReplayState {
   /* === Message-level iteration (current batch) === */
@@ -107,6 +111,10 @@ struct ReplayState {
    * leg_seq.  No writable interest meanwhile (replay_wants_write). */
   int leg_pending;
   unsigned long leg_seq;
+  /** The current leg waits for a federation request slot, since this time
+   * (0: it does not).  leg_pending is set meanwhile, with leg_seq 0, which
+   * no leg carries; replay_fed_slot_freed lets it go on. */
+  time_t slot_wait_since;
   /** PM legs this catch-up has federated (REPLAY_PM_FED_LEGS_MAX). */
   int pm_fed_legs;
   /** A federated PM leg of this catch-up came back REPLAY_TIMED_OUT: no
@@ -225,6 +233,14 @@ extern int replay_wants_write(struct Client *cptr);
 extern void replay_leg_done(struct Client *sptr, unsigned long seq, const char *target,
                             struct HistoryMessage *msgs, int count, int flags,
                             unsigned int type_mask);
+
+/** A federation request slot was freed (free_fed_request): the catch-up
+ * legs waiting for one are looked at on the next timer pass, not inside
+ * the caller, which may be walking the request table.  Each goes on when a
+ * slot past the reserve is free or its wait is over (chathistory_catchup_slot);
+ * the others keep waiting, and a wait that runs out with no slot freed is
+ * looked at when it does. */
+extern void replay_fed_slot_freed(void);
 
 /** The row types a history page read now for @a sptr may carry, as a bit
  * mask over enum HistoryMessageType (0 = every type): the mask the walk
