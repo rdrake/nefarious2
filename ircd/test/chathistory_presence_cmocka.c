@@ -952,6 +952,22 @@ static void test_presence_norm_ms(void **state)
                    PRESENCE_TIME_FROM_MS(99999999999000LL));
 }
 
+/* H11: a responder that holds no record of the account the origin named
+ * walks unfiltered (NULL, rc 0) instead of hiding every row behind a zero
+ * record; the origin filters what it is sent. */
+static void test_presence_account_filter_without_a_record(void **state)
+{
+  struct PresenceQueryFilter *pf;
+  int rc = -2;
+
+  (void)state;
+  strict_on = 1;
+  pf = presence_query_filter_open_account("ann", "#chan", &rc);
+  assert_null(pf);
+  assert_int_equal(rc, 0);
+  strict_on = 0;
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -969,6 +985,7 @@ int main(void)
     cmocka_unit_test(test_presence_coalesce_window_ms),
     cmocka_unit_test(test_presence_norm_ms),
     cmocka_unit_test(test_presence_move_carries_only_a_rename),
+    cmocka_unit_test(test_presence_account_filter_without_a_record),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
