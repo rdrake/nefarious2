@@ -4441,9 +4441,11 @@ static void history_recv_owner_trimmed(const char *const *targets,
 
 /* ---- redaction catch-up index: scan + watermark (design B) ---------- */
 
-/* The watermark lives in the index CF under a key that sorts LAST
- * (time prefix all-ones) so a forward scan from any real time never
- * reaches it before the rows, and is skipped by name if it does. */
+/* The watermarks live in the index CF under keys that sort LAST (time
+ * prefix all-ones) so a forward scan from any real time never reaches one
+ * before the rows, and stops at the first: one per store (H4), the key
+ * below then ':' and the store's name in lower case, and the one an older
+ * build kept for every store, the key alone. */
 static const unsigned char rdx_wm_key[10] =
   { 0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,'w','m' };
 
@@ -4472,8 +4474,8 @@ int history_redact_index_scan(uint64_t since_ms, int limit,
     uint64_t t;
     char rmsgid[RDX_MSGID_MAX];
     struct rdx_val val;
-    if (klen == sizeof rdx_wm_key && memcmp(k, rdx_wm_key, sizeof rdx_wm_key) == 0)
-      continue;
+    if (klen >= 8 && memcmp(k, rdx_wm_key, 8) == 0)
+      break;   /* the watermarks, which sort last: no row is past them */
     if (rdx_key_parse(k, klen, &t, rmsgid, sizeof rmsgid) != 0)
       continue;
     if (rdx_val_parse(v, vlen, &val) != 0)
@@ -4489,31 +4491,61 @@ int history_redact_index_scan(uint64_t since_ms, int limit,
   return n;
 }
 
-uint64_t history_redact_watermark_get(void)
+/** The watermark key of store @a store (rdx_wm_key, ':', its name in lower
+ * case; NULL: rdx_wm_key alone, the one watermark an older build kept for
+ * every store) into @a key.  @return Its length. */
+#define RDX_WM_KMAX (sizeof rdx_wm_key + 1 + HOSTLEN)
+static size_t rdx_wm_key_of(unsigned char key[RDX_WM_KMAX], const char *store)
 {
-  struct db_iter *it;
-  uint64_t wm = 0;
-  if (!history_db_env || !history_cf_redact)
-    return 0;
-  it = db_iter_open(history_db_env, history_cf_redact, NULL);
-  if (!it)
-    return 0;
-  if (db_iter_seek(it, rdx_wm_key, sizeof rdx_wm_key) == DB_OK && db_iter_valid(it)) {
-    size_t klen, vlen;
-    const void *k = db_iter_key(it, &klen);
-    const void *v = db_iter_value(it, &vlen);
-    if (klen == sizeof rdx_wm_key && memcmp(k, rdx_wm_key, klen) == 0 && v && vlen < 32) {
-      char tmp[32];
-      memcpy(tmp, v, vlen); tmp[vlen] = '\0';
-      wm = (uint64_t)strtoull(tmp, NULL, 10);
-    }
+  size_t n = sizeof rdx_wm_key;
+
+  memcpy(key, rdx_wm_key, sizeof rdx_wm_key);
+  if (store) {
+    key[n++] = ':';
+    for (; *store && n < RDX_WM_KMAX; store++)
+      key[n++] = (unsigned char)ToLower(*store);
   }
-  db_iter_close(it);
+  return n;
+}
+
+/** The watermark under @a key (0: none, or unreadable); *@a found set
+ * when there is one. */
+static uint64_t rdx_wm_read(const unsigned char *key, size_t klen, int *found)
+{
+  struct db_val v = { NULL, 0 };
+  uint64_t wm = 0;
+
+  *found = 0;
+  if (db_get(history_db_env, history_cf_redact, key, klen, NULL, &v) != DB_OK)
+    return 0;
+  if (v.base && v.len < 32) {
+    char tmp[32];
+    memcpy(tmp, v.base, v.len);
+    tmp[v.len] = '\0';
+    wm = (uint64_t)strtoull(tmp, NULL, 10);
+    *found = 1;
+  }
+  db_val_free(&v);
   return wm;
 }
 
-int history_redact_watermark_set(uint64_t ms)
+uint64_t history_redact_watermark_get(const char *store)
 {
+  unsigned char key[RDX_WM_KMAX];
+  uint64_t wm;
+  int found;
+
+  if (!history_db_env || !history_cf_redact)
+    return 0;
+  wm = rdx_wm_read(key, rdx_wm_key_of(key, store), &found);
+  if (!found && store)   /* none yet: from where an older build left off */
+    wm = rdx_wm_read(key, rdx_wm_key_of(key, NULL), &found);
+  return wm;
+}
+
+int history_redact_watermark_set(const char *store, uint64_t ms)
+{
+  unsigned char key[RDX_WM_KMAX];
   struct db_writebatch *wb;
   char tmp[32];
   int rc;
@@ -4523,8 +4555,10 @@ int history_redact_watermark_set(uint64_t ms)
   if (!wb)
     return -1;
   ircd_snprintf(0, tmp, sizeof tmp, "%llu", (unsigned long long)ms);
-  db_writebatch_put(wb, history_cf_redact, rdx_wm_key, sizeof rdx_wm_key, tmp, strlen(tmp));
-  rc = db_writebatch_commit(wb, /*sync_durably=*/0);
+  rc = db_writebatch_put(wb, history_cf_redact, key, rdx_wm_key_of(key, store),
+                         tmp, strlen(tmp));
+  if (rc == DB_OK)
+    rc = db_writebatch_commit(wb, /*sync_durably=*/0);
   db_writebatch_destroy(wb);
   return rc == DB_OK ? 0 : -1;
 }

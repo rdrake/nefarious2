@@ -5242,6 +5242,7 @@ static void rdx_scan_emit_cb(uint64_t time_ms, const char *redact_msgid,
 
 struct RdxCatchup {
   char     store_yxx[3];
+  char     store_name[HOSTLEN + 1];   /* whose watermark this moves (H4) */
   int      round;
   uint64_t start_ms;      /* when this round was issued */
   uint64_t last_ms;       /* newest row time seen (for a truncated continuation) */
@@ -5362,7 +5363,7 @@ static void complete_redact_catchup(struct FedRequest *req)
   wd = rdx_watermark_decide(req->cut, req->fed_truncated, rc->round, RDX_CATCHUP_ROUNDS,
                             rc->last_ms, rc->start_ms, &wm);
   if (wd != RDX_WM_KEEP)
-    history_redact_watermark_set(wm);
+    history_redact_watermark_set(rc->store_name, wm);
 
   if (wd == RDX_WM_KEEP && unread)
     ircd_snprintf(0, why, sizeof why, "%d row(s) unread, watermark kept", unread);
@@ -5442,6 +5443,7 @@ static struct FedRequest *start_redact_catchup(const char *store_yxx, uint64_t s
   req = (struct FedRequest *)MyCalloc(1, sizeof(struct FedRequest));
   rc = (struct RdxCatchup *)MyCalloc(1, sizeof(struct RdxCatchup));
   ircd_strncpy(rc->store_yxx, store_yxx, sizeof rc->store_yxx);
+  ircd_strncpy(rc->store_name, cli_name(server), sizeof rc->store_name);
   rc->round = round;
   rc->start_ms = (uint64_t)CurrentTime * 1000ULL;
   ircd_strncpy(req->reqid, reqid, sizeof(req->reqid) - 1);
@@ -5465,18 +5467,22 @@ static struct FedRequest *start_redact_catchup(const char *store_yxx, uint64_t s
 
 /* Trigger: a store just (re)advertised itself -- first sight after our
  * boot, or back after a split -- or its retry came round (rdx_retry_cb).
- * Ask it for what we may have missed since our watermark (60 s slack; 0 =
+ * Ask it for what we may have missed since its watermark (60 s slack; 0 =
  * everything, bounded per round).  No free request slot: asked again
  * while it stays linked. */
 static void redact_catchup_kick(unsigned int store_num)
 {
   char yxx[4];
+  struct Client *server;
   uint64_t wm;
   int miss = 0;
   if (!feature_bool(FEAT_CHATHISTORY_FEDERATION) || !history_is_available())
     return;
-  wm = history_redact_watermark_get();
-  if (!start_redact_catchup(inttobase64(yxx, (int)store_num, 2),
+  server = FindNServer(inttobase64(yxx, (int)store_num, 2));
+  if (!server || server == &me)
+    return;
+  wm = history_redact_watermark_get(cli_name(server));   /* its own (H4) */
+  if (!start_redact_catchup(yxx,
                             wm > 60000 ? wm - 60000 : 0, 1, &miss) && miss)
     rdx_retry_arm((int)store_num, 0, "no free request slot");
 }
