@@ -485,6 +485,13 @@ void metadata_load_account(struct Client *cptr, const char *account)
   (void)cptr; (void)account;
 }
 
+static int load_scrub = -1;       /**< the last metadata_load_account_ex() */
+void metadata_load_account_ex(struct Client *cptr, const char *account, int scrub)
+{
+  (void)cptr; (void)account;
+  load_scrub = scrub;
+}
+
 void metadata_mode_sync_restore(struct Client *cptr, int live)
 {
   (void)cptr; (void)live;
@@ -1339,11 +1346,13 @@ static void test_account_r_tells_the_user(void **state)
   svs = services_link();
   c = registered_user("uuu", 9);
 
+  load_scrub = -1;
   deliver(ms_account, svs, svs, "%s%s R zed 1700000000", NumNick(c));
 
   assert_true(IsAccount(c));
   assert_string_equal(cli_user(c)->account, "zed");
   assert_self_notified_once(c);
+  assert_int_equal(load_scrub, 1);   /* ours, logging in: its keys go */
 }
 
 /* An account change: the same. */
@@ -1357,10 +1366,14 @@ static void test_account_m_tells_the_user(void **state)
   deliver(ms_account, svs, svs, "%s%s R zed 1700000000", NumNick(c));
   nnotified = 0;
 
+  load_scrub = -1;
   deliver(ms_account, svs, svs, "%s%s M zed2 1700000000", NumNick(c));
 
   assert_string_equal(cli_user(c)->account, "zed2");
   assert_self_notified_once(c);
+  /* services renaming the account: the same account, its keys kept by a
+   * server with no store (M8 fix round) */
+  assert_int_equal(load_scrub, 0);
 }
 
 /* N067: an account change that arrives tagged is the origin's event:
