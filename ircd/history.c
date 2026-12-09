@@ -4803,12 +4803,74 @@ int history_is_available(void)
   return history_available;
 }
 
+/** The msgids of a list being attached to, each once: an open-addressed
+ * table of pointers into the rows (which outlive it), grown at half full.
+ * Replaces a rescan of the whole list for every child (H10). */
+struct msgid_set {
+  const char **slot;
+  size_t cap, n;
+};
+
+static size_t msgid_set_hash(const char *s)
+{
+  size_t h = 2166136261u;
+
+  for (; *s; s++)
+    h = (h ^ (unsigned char)*s) * 16777619u;
+  return h;
+}
+
+/** Put @a id in @a set.  @return 1 when it was not there, else 0. */
+static int msgid_set_add(struct msgid_set *set, const char *id)
+{
+  size_t i;
+
+  if (2 * (set->n + 1) > set->cap) {
+    struct msgid_set grown = { NULL, set->cap ? 2 * set->cap : 64, 0 };
+
+    grown.slot = (const char **)MyCalloc(grown.cap, sizeof(*grown.slot));
+    for (i = 0; i < set->cap; i++)
+      if (set->slot[i])
+        (void)msgid_set_add(&grown, set->slot[i]);
+    MyFree(set->slot);
+    *set = grown;
+  }
+  for (i = msgid_set_hash(id) & (set->cap - 1); set->slot[i];
+       i = (i + 1) & (set->cap - 1))
+    if (strcmp(set->slot[i], id) == 0)
+      return 0;
+  set->slot[i] = id;
+  set->n++;
+  return 1;
+}
+
+static int msgid_set_has(const struct msgid_set *set, const char *id)
+{
+  size_t i;
+
+  if (!set->cap)
+    return 0;
+  for (i = msgid_set_hash(id) & (set->cap - 1); set->slot[i];
+       i = (i + 1) & (set->cap - 1))
+    if (strcmp(set->slot[i], id) == 0)
+      return 1;
+  return 0;
+}
+
 int history_attach_context(const char *target, struct HistoryMessage *messages)
+{
+  return history_attach_context_max(target, messages, HISTORY_CTX_PER_PARENT,
+                                    HISTORY_CTX_BUDGET);
+}
+
+int history_attach_context_max(const char *target, struct HistoryMessage *messages,
+                               int per_parent, int budget)
 {
   struct db_snapshot *snap;
   struct db_iter *ri_it;
   struct HistoryMessage *msg;
-  int added = 0;
+  struct msgid_set ids = { NULL, 0, 0 };
+  int added = 0, reads = 0;
   int rc;
 
   if (!history_available || !messages)
@@ -4826,14 +4888,23 @@ int history_attach_context(const char *target, struct HistoryMessage *messages)
     return 0;
   }
 
+  for (msg = messages; msg; msg = msg->next)
+    (void)msgid_set_add(&ids, msg->msgid);
+
   /* One iterator per message, bounded to exactly that message's
    * children (history_prefix_iter): most messages have none, and an
    * unbounded seek for a childless parent walked on through whatever
    * came next -- the dead run of another server's aged-out children in
-   * this target, or the next target's. */
+   * this target, or the next target's.
+   *
+   * What it reads is bounded (H10): a parent's first @a per_parent
+   * children other than REDACTs, and @a budget such reads in all.  The
+   * index says which links are REDACTs, and those are always read: one
+   * hides its parent.  A legacy link (no type in the index) past the
+   * budget is not read and its parent is marked unread (fail closed). */
   for (msg = messages; msg; msg = msg->next) {
     char prefix[CHANNELLEN + HISTORY_MSGID_LEN + 4];
-    int plen;
+    int plen, kept = 0;
 
     /* Skip context messages themselves (don't attach context to context) */
     if (msg->is_context)
@@ -4865,6 +4936,22 @@ int history_attach_context(const char *target, struct HistoryMessage *messages)
       if (klen <= (size_t)plen ||
           memcmp(kbase, prefix, plen) != 0)
         break;
+      {
+        size_t vlen = 0;
+        const void *vbase = db_iter_value(ri_it, &vlen);
+        enum ri_link link = ri_link_kind(vbase, vlen);
+
+        if (link != RI_LINK_IS_REDACT) {
+          if (link == RI_LINK_NOT_REDACT && kept >= per_parent)
+            goto next_child;
+          if (reads >= budget) {
+            if (link == RI_LINK_LEGACY)
+              msg->ctx_unread = 1;
+            goto next_child;
+          }
+          reads++;
+        }
+      }
 
       /* The bytes after prefix are: timestamp\0child_msgid */
       child_part = (const char *)kbase + plen;
@@ -4879,8 +4966,6 @@ int history_attach_context(const char *target, struct HistoryMessage *messages)
         char main_keybuf[CHANNELLEN + HISTORY_TIMESTAMP_LEN + HISTORY_MSGID_LEN + 8];
         int main_keylen;
         struct HistoryMessage *ctx;
-        int dup_found = 0;
-        struct HistoryMessage *dup;
         struct db_val main_val = { NULL, 0 };
         int grc;
 
@@ -4889,14 +4974,9 @@ int history_attach_context(const char *target, struct HistoryMessage *messages)
         memcpy(child_mid, sep + 1, mid_len);
         child_mid[mid_len] = '\0';
 
-        /* Check if this child msgid is already in the primary list (avoid dup) */
-        for (dup = messages; dup; dup = dup->next) {
-          if (strcmp(dup->msgid, child_mid) == 0) {
-            dup_found = 1;
-            break;
-          }
-        }
-        if (dup_found)
+        /* Already in the list (a row of the page, or a child of another
+         * parent): not again. */
+        if (msgid_set_has(&ids, child_mid))
           goto next_child;
 
         /* Fetch the full message from main CF */
@@ -4942,6 +5022,9 @@ int history_attach_context(const char *target, struct HistoryMessage *messages)
         ircd_strncpy(ctx->timestamp, child_ts, sizeof(ctx->timestamp));
         ircd_strncpy(ctx->msgid, child_mid, sizeof(ctx->msgid));
         ctx->is_context = 1;
+        (void)msgid_set_add(&ids, ctx->msgid);
+        if (ctx->type != HISTORY_REDACT)
+          kept++;
 
         /* Splice in after the parent AND after the context already hung
          * on it: the index walks children in time order, and inserting
@@ -4964,6 +5047,7 @@ next_child:
   }
 
   db_snapshot_destroy(snap);
+  MyFree(ids.slot);
   return added;
 }
 
