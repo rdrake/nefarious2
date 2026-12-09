@@ -1077,15 +1077,12 @@ static void mdsync_send_pull(struct Client *link, unsigned long seq,
 
 void mdsync_on_attach(struct Client *cptr, const char *account)
 {
-  char scope;
   struct DLink *lp;
 
   if (!cptr || !account || !account[0])
     return;
   if (!metadata_lmdb_is_available())
     return;
-
-  scope = MyConnect(cptr) ? 'A' : 'R';
 
   /* A remote client still mid-burst from our point of view: its own
    * server has not finished telling us about it yet, so a pull now
@@ -1106,11 +1103,15 @@ void mdsync_on_attach(struct Client *cptr, const char *account)
 
     if (!IsIRCv3Aware(link) || IsBurst(link))
       continue;
-    if (mdsync_pull_recent(link, account, scope))
+    /* Rows and read markers ('A'), for a remote attach too (M2): a
+     * server with no client of the account still stores its markers and
+     * relays them, and in a chain it is the only way a split-era marker
+     * on the far side reaches the account's own server. */
+    if (mdsync_pull_recent(link, account, 'A'))
       continue;
     one[0] = account;
-    mdsync_send_pull(link, 0, scope, one, 1);
-    mdsync_note_pulled(link, account, scope);
+    mdsync_send_pull(link, 0, 'A', one, 1);
+    mdsync_note_pulled(link, account, 'A');
   }
 }
 
@@ -1119,20 +1120,18 @@ void mdsync_on_attach(struct Client *cptr, const char *account)
 /* ------------------------------------------------------------------ */
 
 /** Transient dedup table used only while building one link's EOB
- * re-pull queue (mdsync_link_eob): maps a casefolded account name to
- * the scope ('A' or 'R') it will be queued at, so a LATER local match
- * can upgrade an earlier remote-only entry from 'R' to 'A' via a
- * direct lookup instead of a linear search over everything already
- * appended.  Sized and probed the same way as mdsync_pull_table above
- * (same mdsync_pull_hash); on the same impossibly-unlikely "every slot
- * full of other accounts" overflow, the account being inserted is
- * simply skipped (logged at L_WARNING) rather than clearing a table
- * that is only alive for the one mdsync_link_eob() call that built it. */
+ * re-pull queue (mdsync_link_eob): the casefolded account names already
+ * queued, found by a direct lookup instead of a linear search over
+ * everything already appended.  Sized and probed the same way as
+ * mdsync_pull_table above (same mdsync_pull_hash); on the same
+ * impossibly-unlikely "every slot full of other accounts" overflow, the
+ * account being inserted is simply skipped (logged at L_WARNING) rather
+ * than clearing a table that is only alive for the one mdsync_link_eob()
+ * call that built it. */
 #define MDSYNC_EOB_DEDUP_SIZE MDSYNC_PULL_TABLE_SIZE
 
 struct mdsync_eob_dedup {
   char account[ACCOUNTLEN + 1];
-  char scope;
   unsigned char used;
 };
 
@@ -1157,16 +1156,12 @@ static struct mdsync_eob_dedup *mdsync_eob_dedup_slot(
   return NULL;
 }
 
-/** Send @a link's next EOB batch (<=16 accounts, one scope), or --
+/** Send @a link's next EOB batch (<=16 accounts, scope 'A'), or --
  * once its queue is exhausted -- log the completion line and free it.
  * Called once by mdsync_link_eob() to start a sweep, and once more by
  * mdsync_on_pull_end() for every "MD . seq" that closes the previous
  * batch (W4 plan Task 10: "one outstanding request; the next batch
- * goes out only on MD . <outstanding seq>").  A batch never mixes
- * scope -- the wire form carries exactly one scope token -- so it
- * stops either at 16 entries or at the point (if any) where the
- * queued scope changes, even though the two scope blocks are built
- * contiguously by mdsync_link_eob().
+ * goes out only on MD . <outstanding seq>").
  * @param[in] link The link being asked (unchanged across the sweep).
  * @param[in] st @a link's per-link state, already allocated by the
  *            caller (mdsync_link_state(link)).
@@ -1174,7 +1169,6 @@ static struct mdsync_eob_dedup *mdsync_eob_dedup_slot(
 static void mdsync_eob_send_next(struct Client *link, struct MdSyncLink *st)
 {
   const char *batch[16];
-  char scope;
   int n = 0;
   unsigned int i;
 
@@ -1193,10 +1187,7 @@ static void mdsync_eob_send_next(struct Client *link, struct MdSyncLink *st)
     return;
   }
 
-  scope = st->eob_queue[st->eob_queue_next].scope;
-  for (i = st->eob_queue_next;
-       i < st->eob_queue_count && n < 16 && st->eob_queue[i].scope == scope;
-       i++)
+  for (i = st->eob_queue_next; i < st->eob_queue_count && n < 16; i++)
     batch[n++] = st->eob_queue[i].account;
 
   st->eob_seq_next++;
@@ -1204,7 +1195,7 @@ static void mdsync_eob_send_next(struct Client *link, struct MdSyncLink *st)
     st->eob_seq_next = 1;
   st->eob_outstanding_seq = st->eob_seq_next;
 
-  mdsync_send_pull(link, st->eob_outstanding_seq, scope, batch, n);
+  mdsync_send_pull(link, st->eob_outstanding_seq, 'A', batch, n);
   st->eob_requests_sent++;
   st->eob_queue_next += (unsigned int)n;
 }
@@ -1214,7 +1205,7 @@ void mdsync_link_eob(struct Client *link)
   struct MdSyncLink *st;
   struct mdsync_eob_dedup *dedup;
   struct Client *acptr;
-  unsigned int a_count, r_count, total, idx;
+  unsigned int total, idx;
   int i;
 
   if (!link || !IsIRCv3Aware(link))
@@ -1235,7 +1226,6 @@ void mdsync_link_eob(struct Client *link)
   for (acptr = GlobalClientList; acptr; acptr = cli_next(acptr)) {
     char key[ACCOUNTLEN + 1];
     struct mdsync_eob_dedup *slot;
-    char scope;
     const char *account;
 
     if (!IsUser(acptr) || !IsAccount(acptr))
@@ -1245,11 +1235,6 @@ void mdsync_link_eob(struct Client *link)
       continue;
 
     mdsync_pull_key(key, account);
-    /* A held ghost is still MyConnect (bouncer hold/revive keeps the
-     * local Client around) -- counts as local here exactly as
-     * mdsync_on_attach's own scope rule does. */
-    scope = MyConnect(acptr) ? 'A' : 'R';
-
     slot = mdsync_eob_dedup_slot(dedup, key);
     if (!slot) {
       log_write(LS_SYSTEM, L_WARNING, 0,
@@ -1261,26 +1246,13 @@ void mdsync_link_eob(struct Client *link)
     if (!slot->used) {
       slot->used = 1;
       ircd_strncpy(slot->account, key, sizeof(slot->account));
-      slot->scope = scope;
-    } else if (scope == 'A' && slot->scope == 'R') {
-      /* A local client of this account exists too -- 'A' always wins
-       * over an earlier 'R' seen from some other client of the same
-       * account, independent of which one this walk reached first. */
-      slot->scope = 'A';
     }
   }
 
-  a_count = 0;
-  r_count = 0;
-  for (idx = 0; idx < MDSYNC_EOB_DEDUP_SIZE; idx++) {
-    if (!dedup[idx].used)
-      continue;
-    if (dedup[idx].scope == 'A')
-      a_count++;
-    else
-      r_count++;
-  }
-  total = a_count + r_count;
+  total = 0;
+  for (idx = 0; idx < MDSYNC_EOB_DEDUP_SIZE; idx++)
+    if (dedup[idx].used)
+      total++;
 
   if (total == 0) {
     MyFree(dedup);
@@ -1306,23 +1278,13 @@ void mdsync_link_eob(struct Client *link)
     return;
   }
 
-  /* 'A' entries first, then 'R' (W4 plan Task 10 rule) -- two passes
-   * over the dedup table rather than one, since open addressing gives
-   * no insertion order to rely on. */
+  /* Every account at scope 'A', rows and read markers, whether or not
+   * a client of it is here (M2; mdsync_on_attach says why). */
   idx = 0;
   for (i = 0; i < (int)MDSYNC_EOB_DEDUP_SIZE; i++) {
-    if (dedup[i].used && dedup[i].scope == 'A') {
+    if (dedup[i].used) {
       ircd_strncpy(st->eob_queue[idx].account, dedup[i].account,
                   sizeof(st->eob_queue[idx].account));
-      st->eob_queue[idx].scope = 'A';
-      idx++;
-    }
-  }
-  for (i = 0; i < (int)MDSYNC_EOB_DEDUP_SIZE; i++) {
-    if (dedup[i].used && dedup[i].scope == 'R') {
-      ircd_strncpy(st->eob_queue[idx].account, dedup[i].account,
-                  sizeof(st->eob_queue[idx].account));
-      st->eob_queue[idx].scope = 'R';
       idx++;
     }
   }
@@ -1347,8 +1309,7 @@ void mdsync_link_eob(struct Client *link)
    * second, redundant ask while this sweep is still working through
    * its own queue (W4 plan Task 10). */
   for (i = 0; i < (int)total; i++)
-    mdsync_note_pulled(link, st->eob_queue[i].account,
-                       st->eob_queue[i].scope);
+    mdsync_note_pulled(link, st->eob_queue[i].account, 'A');
 
   mdsync_eob_send_next(link, st);
 }
