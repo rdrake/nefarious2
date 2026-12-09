@@ -55,6 +55,9 @@
 #include "channel.h"
 #include "client.h"
 #include "crdt_hlc.h"
+#include "db_cursor.h"
+#include "db_env.h"
+#include "db_txn.h"
 #include "hash.h"
 #include "history.h"
 #include "ircd.h"
@@ -910,6 +913,198 @@ static void a_restamp_of_many_rows(void **state)
   assert_int_equal(history_restamp_incarnation("#walk", RS_T2, RS_T1), 0);
 }
 
+/* ------------------------------------------------------------------ */
+/* The context attach reads a bounded number of children (H10)         */
+/* ------------------------------------------------------------------ */
+
+/** A reaction to @a parent, at the next row's time. */
+static void react_to(const char *parent, int n)
+{
+  char msgid[32], ts[HISTORY_TIMESTAMP_LEN], tags[96];
+
+  snprintf(msgid, sizeof msgid, "re%s_%03d", parent, n);
+  row_stamp(next_row++, ts, sizeof ts);
+  snprintf(tags, sizeof tags, "+reply=%s;+draft/react=x", parent);
+  assert_int_equal(history_store_message(msgid, ts, TARGET, NULL, "n!u@h", "acct",
+                                         HISTORY_TAGMSG, "", tags, NULL), 0);
+}
+
+/** A list of stub rows naming @a a and @a b, as a children request
+ * builds one. */
+static struct HistoryMessage *two_parents(const char *a, const char *b)
+{
+  struct HistoryMessage *pa = calloc(1, sizeof(*pa)), *pb = calloc(1, sizeof(*pb));
+
+  strcpy(pa->msgid, a);
+  strcpy(pa->target, TARGET);
+  strcpy(pb->msgid, b);
+  strcpy(pb->target, TARGET);
+  pa->next = pb;
+  return pa;
+}
+
+/** Of one row's children, @a type ones up to the next parent. */
+static int children_of(const struct HistoryMessage *parent, int type)
+{
+  int n = 0;
+
+  for (parent = parent->next; parent && parent->is_context; parent = parent->next)
+    if ((int)parent->type == type)
+      n++;
+  return n;
+}
+
+/** A reply to @a parent, at the next row's time. */
+static void reply_to(const char *parent, int n)
+{
+  char msgid[32], ts[HISTORY_TIMESTAMP_LEN], tags[96];
+
+  snprintf(msgid, sizeof msgid, "rp%s_%03d", parent, n);
+  row_stamp(next_row++, ts, sizeof ts);
+  snprintf(tags, sizeof tags, "+reply=%s", parent);
+  assert_int_equal(history_store_message(msgid, ts, TARGET, NULL, "n!u@h", "acct",
+                                         HISTORY_PRIVMSG, "re", tags, NULL), 0);
+}
+
+/** Make every reply-index link under @a parent one an older build wrote
+ * (an empty value: no type), with the store closed, and reopen it. */
+static void untype_children_of(const char *parent)
+{
+  struct db_env_opts eo;
+  struct db_cf_opts co;
+  struct db_env *env = NULL;
+  struct db_cf *cf = NULL;
+  struct db_iter *it;
+  struct db_writebatch *wb;
+  char needle[64];
+  size_t nlen;
+  int n = 0;
+
+  history_shutdown();
+  memset(&eo, 0, sizeof eo);
+  memset(&co, 0, sizeof co);
+  assert_int_equal(db_env_open(store_dir, &eo, 16, &env), DB_OK);
+  assert_int_equal(db_cf_open(env, "reply_index", &co, &cf), DB_OK);
+  nlen = (size_t)snprintf(needle, sizeof needle, "%c%s%c", 0, parent, 0);
+  wb = db_writebatch_new(env);
+  it = db_iter_open(env, cf, NULL);
+  for (db_iter_seek_first(it); db_iter_valid(it); db_iter_next(it)) {
+    size_t klen;
+    const char *k = db_iter_key(it, &klen);
+
+    if (memmem(k, klen, needle, nlen)) {
+      assert_int_equal(db_writebatch_put(wb, cf, k, klen, "", 0), DB_OK);
+      n++;
+    }
+  }
+  db_iter_close(it);
+  assert_true(n > 0);
+  assert_int_equal(db_writebatch_commit(wb, 1), DB_OK);
+  db_writebatch_destroy(wb);
+  db_env_close(env);
+  assert_int_equal(history_init(store_dir), 0);
+}
+
+static void the_attach_reads_a_bounded_number_of_children(void **state)
+{
+  struct HistoryMessage *list, *b;
+  int i;
+
+  (void)state;
+  store_row(next_row++);                          /* row0000000 */
+  store_row(next_row++);                          /* row0000001 */
+  for (i = 0; i < 150; i++)
+    react_to("row0000000", i);
+  redact_row(0);                                  /* after every reaction */
+  for (i = 0; i < 5; i++)
+    react_to("row0000001", i);
+
+  /* A row's first per_parent reactions, and its REDACT however late. */
+  list = two_parents("row0000000", "row0000001");
+  assert_int_equal(history_attach_context_max(TARGET, list, 100, 2000), 106);
+  assert_int_equal(children_of(list, HISTORY_TAGMSG), 100);
+  assert_int_equal(children_of(list, HISTORY_REDACT), 1);
+  for (b = list->next; b->is_context; b = b->next)
+    ;
+  assert_string_equal(b->msgid, "row0000001");
+  assert_int_equal(children_of(b, HISTORY_TAGMSG), 5);
+  assert_false(list->ctx_unread || b->ctx_unread);
+  history_free_messages(list);
+
+  /* The budget for the whole list: spent on the first row, the REDACT
+   * still read; nothing of the second, which is not marked unread (the
+   * index says none of them is a REDACT). */
+  list = two_parents("row0000000", "row0000001");
+  assert_int_equal(history_attach_context_max(TARGET, list, 100, 50), 51);
+  assert_int_equal(children_of(list, HISTORY_TAGMSG), 50);
+  assert_int_equal(children_of(list, HISTORY_REDACT), 1);
+  for (b = list->next; b->is_context; b = b->next)
+    ;
+  assert_int_equal(children_of(b, HISTORY_TAGMSG), 0);
+  assert_false(list->ctx_unread || b->ctx_unread);
+  history_free_messages(list);
+
+  /* A child already in the list is not added again. */
+  list = two_parents("row0000001", "rerow0000001_002");
+  assert_int_equal(history_attach_context(TARGET, list), 4);
+  history_free_messages(list);
+}
+
+/** Replies count against a row's bound like reactions: a busy thread
+ * root spends no more of the budget than per_parent, and the next row's
+ * reactions are still read. */
+static void replies_count_against_a_row_s_bound(void **state)
+{
+  struct HistoryMessage *list, *b;
+  int i;
+
+  (void)state;
+  store_row(next_row++);                          /* row0000000 */
+  store_row(next_row++);                          /* row0000001 */
+  for (i = 0; i < 150; i++)
+    reply_to("row0000000", i);
+  for (i = 0; i < 5; i++)
+    react_to("row0000001", i);
+
+  list = two_parents("row0000000", "row0000001");
+  assert_int_equal(history_attach_context_max(TARGET, list, 100, 105), 5);
+  for (b = list->next; b->is_context; b = b->next)
+    ;
+  assert_int_equal(children_of(b, HISTORY_TAGMSG), 5);
+  history_free_messages(list);
+}
+
+/** An older build's links (no type in the index) past the budget are
+ * still read, for a REDACT alone: the REDACT is attached, the reactions
+ * are not, and the row is not marked unread. */
+static void a_legacy_redact_past_the_budget_is_still_read(void **state)
+{
+  struct HistoryMessage *list;
+  int i;
+
+  (void)state;
+  store_row(next_row++);                          /* row0000000 */
+  store_row(next_row++);                          /* row0000001 */
+  for (i = 0; i < 20; i++)
+    react_to("row0000000", i);
+  redact_row(0);
+  untype_children_of("row0000000");
+
+  list = two_parents("row0000000", "row0000001");
+  assert_int_equal(history_attach_context_max(TARGET, list, 100, 10), 11);
+  assert_int_equal(children_of(list, HISTORY_TAGMSG), 10);
+  assert_int_equal(children_of(list, HISTORY_REDACT), 1);
+  assert_false(list->ctx_unread);
+  history_free_messages(list);
+
+  /* Past the row's own bound, the same. */
+  list = two_parents("row0000000", "row0000001");
+  assert_int_equal(history_attach_context_max(TARGET, list, 5, 2000), 6);
+  assert_int_equal(children_of(list, HISTORY_REDACT), 1);
+  assert_false(list->ctx_unread);
+  history_free_messages(list);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -926,6 +1121,12 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_restamp_moves_only_that_incarnations_rows,
                                     case_setup, case_teardown),
     cmocka_unit_test_setup_teardown(a_restamp_of_many_rows,
+                                    case_setup, case_teardown),
+    cmocka_unit_test_setup_teardown(replies_count_against_a_row_s_bound,
+                                    case_setup, case_teardown),
+    cmocka_unit_test_setup_teardown(a_legacy_redact_past_the_budget_is_still_read,
+                                    case_setup, case_teardown),
+    cmocka_unit_test_setup_teardown(the_attach_reads_a_bounded_number_of_children,
                                     case_setup, case_teardown),
   };
 
