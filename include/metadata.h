@@ -262,6 +262,12 @@ extern int metadata_account_purge_expired(void);
  * @param[in] account Account name.
  */
 extern void metadata_load_account(struct Client *cptr, const char *account);
+/** metadata_load_account(), saying whether a server with no store empties
+ * the client's memory first (@a scrub: a client of ours logging in; not a
+ * remote client, nor a services rename).  metadata_load_account() scrubs
+ * a client of ours (MyConnect). */
+extern void metadata_load_account_ex(struct Client *cptr, const char *account,
+                                     int scrub);
 
 /** Get metadata for a client.
  * @param[in] cptr Client to get metadata from.

@@ -158,6 +158,29 @@ extern void metadata_emit_channel_versioned(struct Client *src,
 extern int metadata_account_write(struct Client *src, const char *account,
                                   const char *key, const char *value, int vis);
 
+/** Fold a peer's row stamp @a st, once the row is taken, into this
+ * server's HLC (as metadata_account_merge does), so a write made here
+ * after it gets a later stamp. */
+extern void metadata_stamp_seen(const struct md_stamp *st);
+
+/** With no store, the account's keys as memory holds them: the most
+ * counted keys (metadata_count_client) any client of @a account here
+ * holds, and in *@a held whether any holds @a key.  The storeless receive
+ * ceiling (M8). */
+extern int metadata_account_memory_keys(const char *account, const char *key,
+                                        int *held);
+
+/** With no store, the stamp of the last row of @a account's @a key this
+ * server took or wrote: is @a st later?  Then it is noted as that row
+ * and 1 is returned; 0 for a row no later than it (a peer's stale row,
+ * from a side that missed a later write, is dropped as a merge drops
+ * it).  A key with nothing noted takes any row.  A delete is noted as any
+ * row is: it beats an older row of the key.  The table is bounded (m_metadata.c): an account past its
+ * bound, or the account holding the most when the table is full, loses
+ * its oldest-stamped key. */
+extern int metadata_memory_stamp_take(const char *account, const char *key,
+                                      const struct md_stamp *st);
+
 /** The entry of @a key that a delete for @a account would remove: the
  * stored row when there is a store, else the memory of a client of the
  * account here.  A delete line carries no visibility of its own: it is
