@@ -6425,6 +6425,23 @@ static struct Client *children_store(int si)
   return server;
 }
 
+/** A page query's identity token (H11): " A<account>" for a requester
+ * with an account, else "".  It follows the type mask (parv[11]), and a
+ * responder that cannot resolve the requester's numeric (an alias it
+ * lacks, a BX swap still in flight) filters by the account alone; one
+ * that can checks the numeric still carries that account
+ * (targets_requester).  A session anchor lives on the origin alone, so a
+ * requester without an account sends none: the responder walks
+ * unfiltered, as before.  Not on K (its list is parv[11]; it applies no
+ * presence filter) nor S (its selectors are). */
+static const char *page_idtok(struct Client *sptr, char *buf, size_t len)
+{
+  if (!IsAccount(sptr) || !cli_user(sptr) || !cli_user(sptr)->account[0])
+    return "";
+  ircd_snprintf(0, buf, len, " A%s", cli_user(sptr)->account);
+  return buf;
+}
+
 /** Send one store the children request (CH Q K, W5 Task 14): @a ids packed
  * into lines of at most @a room bytes of list, '+' on every line but the
  * last ('*').  Every id fits a line (start_fed_query dropped any that
@@ -6675,6 +6692,8 @@ static struct FedRequest *start_fed_query_ex(struct Client *sptr, const char *ta
     int si;
     unsigned int mask = req->type_mask;
     char token = ops_override ? 'F' : 'P';
+    char idbuf[ACCOUNTLEN + 3];
+    const char *idtok = page_idtok(sptr, idbuf, sizeof(idbuf));
     char kreqid[sizeof(req->reqid) + 1] = "";
     size_t room = 0;
 
@@ -6734,10 +6753,10 @@ static struct FedRequest *start_fed_query_ex(struct Client *sptr, const char *ta
          * receive, so the responder skips the rest INSIDE its walk and
          * its limit+1 probe counts VISIBLE rows.  0 = all types.  Older
          * responders ignore the extra param (audit #8). */
-        sendcmdto_one(&me, CMD_CHATHISTORY, server, "Q %s %c %s %d %s %s %s %c%s %x",
+        sendcmdto_one(&me, CMD_CHATHISTORY, server, "Q %s %c %s %d %s %s %s %c%s %x%s",
                       target, s2s_subcmd, s2s_ref, limit, reqid, dest_yxx,
                       s2s_ref2[0] ? s2s_ref2 : "*",
-                      token, req->client_yxx, mask);
+                      token, req->client_yxx, mask, idtok);
         pages_sent++;
       }
 
@@ -7288,6 +7307,8 @@ static void autoreplay_next_channel(struct AutoReplayContext *ctx)
     /* Send LATEST * query to all storage servers */
     {
       int si;
+      char idbuf[ACCOUNTLEN + 3];
+      const char *idtok = page_idtok(sptr, idbuf, sizeof(idbuf));
       for (si = 0; si < MAX_AD_SERVERS; si++) {
         struct ChathistoryAd *ad = server_ads[si];
         struct Client *server;
@@ -7310,10 +7331,10 @@ static void autoreplay_next_channel(struct AutoReplayContext *ctx)
          * rows this connection can receive (re-review 2026-09-07 R7;
          * the bare six-param form left the responder unfiltered and a
          * JOIN/PART run longer than the limit emptied the page). */
-        sendcmdto_one(&me, CMD_CHATHISTORY, server, "Q %s L %s %d %s %s * P%s %x",
+        sendcmdto_one(&me, CMD_CHATHISTORY, server, "Q %s L %s %d %s %s * P%s %x%s",
                       channame, ctx->timestamp[0] ? ctx->timestamp : "*",
                       ctx->limit, reqid, dest_yxx, ctx->client_yxx,
-                      ctx->type_mask);
+                      ctx->type_mask, idtok);
       }
     }
 
@@ -8861,16 +8882,27 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
      * session anchor lives in memory on the origin alone.  Unresolvable
      * or session-anchored requesters get the unfiltered walk (the
      * origin post-filters, as before). */
+    /* The origin's identity token (H11, page_idtok), on a page query:
+     * the numeric must still carry that account, and a P requester whose
+     * numeric this store cannot resolve is filtered by the account alone.
+     * An F requester's override only its client can show: unresolved, it
+     * walks unfiltered (the origin post-filters). */
     if (requester && (requester[0] == 'P' || requester[0] == 'F')
         && requester[1] && IsChannelName(target)) {
-      struct Client *rq = findNUser(requester + 1);
-      if (rq && IsUser(rq) && IsAccount(rq) && cli_user(rq)
-          && cli_user(rq)->account[0]) {
-        if (open_query_presence(rq, target, requester[0] == 'F', &fed_pf) < 0) {
-          /* Fail closed exactly as the origin would. */
-          sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0", reqid);
-          return 0;
-        }
+      const char *idtok = (parc >= 12 && parv[11][0] == 'A' && parv[11][1]
+                           && query_subcmd_char
+                           && strchr("LBARW", query_subcmd_char)) ? parv[11] : NULL;
+      struct Client *rq = targets_requester(requester, idtok);
+      int rc = 0;
+
+      if (rq && IsAccount(rq) && cli_user(rq)->account[0])
+        rc = open_query_presence(rq, target, requester[0] == 'F', &fed_pf);
+      else if (!rq && idtok && requester[0] == 'P')
+        fed_pf = presence_query_filter_open_account(idtok + 1, target, &rc);
+      if (rc < 0) {
+        /* Fail closed exactly as the origin would. */
+        sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0", reqid);
+        return 0;
       }
     }
 
