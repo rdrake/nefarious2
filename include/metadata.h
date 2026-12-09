@@ -250,6 +250,15 @@ extern int metadata_readmarker_foreach(const char *account,
  */
 extern int metadata_account_clear(const char *account);
 
+/** The -R wipe of @a chptr's store rows: each live row becomes a
+ * tombstone (node 0) at the later of its own stamp's successor and now
+ * less the accepted skew (MD_FLOOR_MARGIN_MS), so a stale copy from a
+ * server that missed the -R loses to it at the next +R, it lives out
+ * the tombstones' lifetime, and a write made after the -R (stamped past
+ * it here, metadata_channel_write()) does not lose to it.
+ * @return 0 on success, -1 on error, with no store, or with a key left. */
+extern int metadata_channel_wipe(struct Channel *chptr);
+
 /** Purge expired metadata entries from LMDB.
  * Called periodically to enforce METADATA_CACHE_TTL.
  * @return Number of entries purged, or -1 on error.
@@ -934,6 +943,16 @@ extern void metadata_client_memory_set(struct Client *cptr, const char *key,
  * md_stamp shape the metadata_lww.h codec and store use.
  */
 extern struct md_stamp metadata_stamp_now(void);
+
+/** A stamp for a local write of @a account's (or a +R channel's) @a key,
+ * into *@a out: now, moved past the stored row's stamp (md_stamp_beat()),
+ * so the write wins over a row taken from a peer whose clock runs ahead
+ * of ours.  Now alone with no store or no row.
+ * @return 0; -1 when the row's clock could not be read, or nothing sorts
+ * after it: the caller does not write (a bare stamp could land below the
+ * row it means to replace). */
+extern int metadata_account_stamp_next(const char *account, const char *key,
+                                       struct md_stamp *out);
 
 /** At start-up, once the store is open: move this server's clock past the
  * newest stamp the store holds (account and channel rows, live or
