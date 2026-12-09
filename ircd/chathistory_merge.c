@@ -42,6 +42,12 @@
 #include <string.h>
 #include <time.h>
 
+void hm_lend_tags(struct HistoryMessage *kept, const char *tags)
+{
+  if (!kept->client_tags[0] && tags && tags[0])
+    ircd_strncpy(kept->client_tags, tags, sizeof(kept->client_tags));
+}
+
 struct HistoryMessage *hm_find_dup(struct HistoryMessage *list,
                                    const struct HistoryMessage *check)
 {
@@ -62,6 +68,33 @@ struct HistoryMessage *hm_find_dup(struct HistoryMessage *list,
       if (strcmp(m_content, check_content) == 0)
         return m;
     }
+  }
+  return NULL;
+}
+
+/** Another responder's copy of @a msg already held in @a list in the same
+ * place: a row against the rows, a context child against the children of
+ * the same parent.  A copy has the same msgid and time: every store holds
+ * a row under the msgid it was relayed with, but a store may have
+ * re-stamped its time (a peer's out-of-range time on receipt), and the
+ * requester's presence filter judges each time by itself.  hm_find_dup's
+ * other test (same time, sender, type and content under another msgid) is
+ * left to the merge: two reactions of one sender in one millisecond differ
+ * only in their tags.  A row and a context child of one message are both
+ * kept, as they were before (one store's page row is another's context). */
+static struct HistoryMessage *hm_held_copy(struct HistoryMessage *list,
+                                           const struct HistoryMessage *msg)
+{
+  struct HistoryMessage *m;
+
+  for (m = list; m; m = m->next) {
+    if (!m->is_context != !msg->is_context)
+      continue;
+    if (msg->is_context && strcmp(m->ctx_parent, msg->ctx_parent) != 0)
+      continue;
+    if (strcmp(m->msgid, msg->msgid) == 0
+        && strcmp(m->timestamp, msg->timestamp) == 0)
+      return m;
   }
   return NULL;
 }
@@ -101,15 +134,11 @@ struct HistoryMessage *hm_merge(struct HistoryMessage *list1,
       }
     }
 
-    /* Deduplicate.  The dropped copy may be the only one that kept the
-     * message's client-only tags: a local row stored before relays kept
-     * them (W5 Task 1), or one a peer sent back with ,C while the kept
-     * copy came from an older peer that sends none.  The kept row takes
-     * them then, and never loses tags of its own. */
+    /* Deduplicate; the kept row takes the dropped one's tags when it has
+     * none (hm_lend_tags; W5 Task 1). */
     kept = hm_find_dup(result, pick);
     if (kept) {
-      if (!kept->client_tags[0] && pick->client_tags[0])
-        ircd_strncpy(kept->client_tags, pick->client_tags, sizeof(kept->client_tags));
+      hm_lend_tags(kept, pick->client_tags);
       continue;
     }
 
@@ -913,7 +942,7 @@ enum hm_admit hm_leg_add(struct hm_page_leg *leg, struct HistoryMessage *msg,
                          int row_max, int ctx_max)
 {
   char parent[HISTORY_MSGID_LEN], tags[sizeof(leg->decl[0].tags)];
-  struct HistoryMessage **tp;
+  struct HistoryMessage **tp, *held;
   enum hm_admit a;
 
   /* A type out of range (a peer's) is never taken: nothing downstream
@@ -933,6 +962,21 @@ enum hm_admit hm_leg_add(struct hm_page_leg *leg, struct HistoryMessage *msg,
     /* F-3's fallback: its declaration may be the one the full table lost */
     msg->is_context = 1;
     ircd_strncpy(msg->ctx_parent, parent, sizeof(msg->ctx_parent));
+  }
+
+  /* Another responder's copy, already held (every store asked may hold
+   * the row; H5): not counted, so copies never fill the caps and push out
+   * a row or child held only once.  The held copy takes the dropped one's
+   * tags (hm_lend_tags, as in hm_merge), and a row counts it
+   * (fed_copies, for hm_leg_declare).  The requester's own rows are not
+   * looked at: the merge settles those, after the page's REDACTs are
+   * all in. */
+  if ((held = hm_held_copy(leg->msgs, msg))) {
+    hm_lend_tags(held, msg->client_tags);
+    if (!held->is_context)
+      held->fed_copies++;
+    history_free_messages(msg);
+    return HM_DROP_COPY;
   }
 
   a = hm_fed_admit(msg->is_context, &leg->rows, &leg->ctx, row_max, ctx_max);
@@ -961,6 +1005,30 @@ void hm_leg_declare(struct hm_page_leg *leg, const char *parent,
      * declaration waits for its own row. */
     if (strcmp(m->msgid, child) != 0 || m->is_context)
       continue;
+    if (m->fed_copies > 0) {
+      /* Several responders sent it as a row, one copy kept (H5): this
+       * one's copy is the child, the others' stay a row.  A context copy
+       * of it, as moving the row would have left with every copy kept. */
+      struct HistoryMessage *c;
+
+      m->fed_copies--;
+      if (hm_fed_admit(1, &leg->rows, &leg->ctx, 0, ctx_max) == HM_DROP_CONTEXT) {
+        hm_idset_note_redact(&leg->side, m->type,
+                             m->dyn_content ? m->dyn_content : m->content);
+        return;
+      }
+      c = (struct HistoryMessage *)MyMalloc(sizeof(*c));
+      memcpy(c, m, sizeof(*c));
+      c->dyn_content = NULL;            /* a peer row's text is inline */
+      c->raw_content = NULL;
+      c->fed_copies = 0;
+      c->is_context = 1;
+      ircd_strncpy(c->ctx_parent, parent, sizeof(c->ctx_parent));
+      hm_lend_tags(c, tags);
+      c->next = m->next;
+      m->next = c;
+      return;
+    }
     leg->rows--;
     if (hm_fed_admit(1, &leg->rows, &leg->ctx, 0, ctx_max) == HM_DROP_CONTEXT) {
       *pp = m->next;

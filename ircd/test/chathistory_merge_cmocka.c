@@ -1376,7 +1376,8 @@ static void test_side_seeded_before_merge(void **s)
 /* Minor 1: with three or more stores two responders can each declare the
  * same child.  The second declaration must wait for its own row, not be
  * swallowed by the first responder's row (already context) -- or the
- * second copy arrives undeclared and is merged as a row. */
+ * second copy arrives undeclared and is merged as a row.  That copy then
+ * takes its declaration and is dropped uncounted (H5). */
 static void test_leg_two_responders_declare_one_child(void **s)
 {
   struct hm_page_leg leg;
@@ -1390,10 +1391,75 @@ static void test_leg_two_responders_declare_one_child(void **s)
   hm_leg_declare(&leg, "P", "X", "", 500);                       /* B */
   assert_int_equal(leg.ndecl, 1);
   assert_int_equal(hm_leg_add(&leg, bare_tag("X", "5.000"), NULL, 500, 500),
-                   HM_ADMIT_CONTEXT);
+                   HM_DROP_COPY);
   assert_int_equal(leg.rows, 1);
+  assert_int_equal(leg.ctx, 1);
+  assert_int_equal(leg.ndecl, 0);
+  hm_leg_free(&leg);
+}
+
+/* H5: every store asked may hold a row, so each answer can carry a copy
+ * of it.  Another responder's copy of a row the leg holds (same msgid and
+ * time) is dropped uncounted (HM_DROP_COPY): copies never fill the row
+ * cap and push out a row held once, and the page is not cut for them.
+ * The held row takes a copy's tags only when it has none.  A copy
+ * re-stamped with another time is kept: the presence filter judges each
+ * time by itself.  The requester's own rows are left to the merge. */
+static void test_leg_copies_are_not_counted(void **s)
+{
+  struct hm_page_leg leg;
+  struct HistoryMessage *local = row("L", "1.000", ""), *m;
+
+  (void)s;
+  memset(&leg, 0, sizeof(leg));
+  assert_int_equal(hm_leg_add(&leg, row("A", "2.000", ""), local, 2, 500), HM_ADMIT_ROW);
+  m = row("A", "2.000", "+draft/react=a");
+  assert_int_equal(hm_leg_add(&leg, m, local, 2, 500), HM_DROP_COPY);
+  m = row("A", "2.000", "+draft/react=b");
+  assert_int_equal(hm_leg_add(&leg, m, local, 2, 500), HM_DROP_COPY);
+  assert_string_equal(leg.msgs->client_tags, "+draft/react=a");
+  assert_int_equal(leg.msgs->fed_copies, 2);
+  assert_int_equal(hm_leg_add(&leg, row("B", "3.000", ""), local, 2, 500), HM_ADMIT_ROW);
+  assert_int_equal(hm_leg_add(&leg, row("B", "3.001", ""), local, 2, 500), HM_DROP_ROW);
+  assert_int_equal(hm_leg_add(&leg, row("L", "1.000", ""), local, 2, 500), HM_DROP_ROW);
+  assert_int_equal(leg.rows, 2);
+  hm_leg_free(&leg);
+  history_free_messages(local);
+}
+
+/* H5, declarations: copies of one child of one parent count once against
+ * the context cap, and a distinct child of the same time still gets in.
+ * A row two responders sent, one copy kept, then declared by a third:
+ * the declared copy is a context copy and the row stays a row, as when
+ * every copy was kept; declared once more, with no copy left, it moves. */
+static void test_leg_declared_copies(void **s)
+{
+  struct hm_page_leg leg;
+  int r;
+
+  (void)s;
+  memset(&leg, 0, sizeof(leg));
+  hm_leg_add(&leg, row("P", "1.000", ""), NULL, 500, 3);
+  for (r = 0; r < 3; r++) {
+    hm_leg_declare(&leg, "P", "X", "", 3);
+    assert_int_equal(hm_leg_add(&leg, bare_tag("X", "5.000"), NULL, 500, 3),
+                     r == 0 ? HM_ADMIT_CONTEXT : HM_DROP_COPY);
+  }
+  hm_leg_declare(&leg, "P", "Y", "", 3);
+  assert_int_equal(hm_leg_add(&leg, bare_tag("Y", "5.000"), NULL, 500, 3),
+                   HM_ADMIT_CONTEXT);
   assert_int_equal(leg.ctx, 2);
   assert_int_equal(leg.ndecl, 0);
+
+  assert_int_equal(hm_leg_add(&leg, bare_tag("Z", "6.000"), NULL, 500, 3), HM_ADMIT_ROW);
+  assert_int_equal(hm_leg_add(&leg, bare_tag("Z", "6.000"), NULL, 500, 3), HM_DROP_COPY);
+  hm_leg_declare(&leg, "P", "Z", "", 3);           /* a third responder's */
+  assert_int_equal(leg.rows, 2);                   /* P, Z */
+  assert_int_equal(leg.ctx, 3);
+  assert_string_equal(ids(leg.msgs), "P X Y Z Z");
+  hm_leg_declare(&leg, "P", "Z", "", 4);           /* no copy left: it moves */
+  assert_int_equal(leg.rows, 1);
+  assert_int_equal(leg.ctx, 4);
   hm_leg_free(&leg);
 }
 
@@ -2282,6 +2348,8 @@ int main(void)
     cmocka_unit_test(test_leg_forget_decl_parent),
     cmocka_unit_test(test_side_seeded_before_merge),
     cmocka_unit_test(test_leg_two_responders_declare_one_child),
+    cmocka_unit_test(test_leg_copies_are_not_counted),
+    cmocka_unit_test(test_leg_declared_copies),
     cmocka_unit_test(test_chunk_of_request),
     cmocka_unit_test(test_responder_skip_keeps_redacts),
     cmocka_unit_test(test_idset_duplicates_do_not_overflow),

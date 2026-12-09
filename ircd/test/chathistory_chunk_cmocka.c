@@ -101,6 +101,7 @@ void history_free_messages(struct HistoryMessage *list)
 
 static struct FedRequest *req;
 static const char *row_type;    /**< the first lines' type */
+static int same_time;           /**< every store's copy at one time (H5) */
 
 /** A request of ours in flight, as start_fed_query leaves it. */
 static struct FedRequest *request_starts(void)
@@ -146,6 +147,7 @@ static int setup(void **state)
   rows_lost = 0;
   nstored = 0;
   row_type = "0";
+  same_time = 0;
   request_starts();
   return 0;
 }
@@ -192,7 +194,8 @@ static void b_line(struct Client *link, struct Client *store, const char *reqid,
     /* each store's copy at its own millisecond (as a store that re-stamped
      * a row would have it): two copies of the row are kept, each to be
      * checked whole */
-    parv[parc++] = store == &store_x ? "1700000001.000"
+    parv[parc++] = same_time ? "1700000001.000"
+                   : store == &store_x ? "1700000001.000"
                    : store == &store_y ? "1700000001.001" : "1700000001.002";
     parv[parc++] = (char *)row_type;
     parv[parc++] = "ann!a@h";
@@ -380,6 +383,33 @@ static void the_children_leg_keeps_responders_apart(void **state)
   assert_int_equal(rows_lost, 0);
 }
 
+/** Two stores send their copy of the same child, at the same time and
+ * under the same parent (H5): it is held and counted once, and each copy
+ * took its own declaration. */
+static void copies_of_a_child_count_once(void **state)
+{
+  char p[8][600];
+  struct Client *from[2] = { &store_x, &hub };
+  int i;
+
+  (void)b64_pieces("short", 120, p, 8);
+  req->k_ids = MyCalloc(1, sizeof(*req->k_ids));
+  strcpy(req->k_ids[0], "AB-0");
+  req->k_id_count = 1;
+  row_type = "8";                      /* HISTORY_TAGMSG */
+  same_time = 1;
+  for (i = 0; i < 2; i++) {
+    strcpy(req->k_decl[i].child, "AB-1");
+    strcpy(req->k_decl[i].parent, "AB-0");
+  }
+  req->k_decl_count = 2;
+  for (i = 0; i < 2; i++)
+    b_line(&hub, from[i], REQID "K", "AB-1", 1, 0, p[0]);
+  assert_int_equal(copies(req->k_msgs, "AB-1"), 1);
+  assert_int_equal(req->k_count, 1);
+  assert_int_equal(req->k_decl_count, 0);
+}
+
 /** A responder's continuation with no first line of its own is not put
  * on another responder's row. */
 static void a_continuation_never_joins_another_store_s_row(void **state)
@@ -519,6 +549,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(two_responders_over_two_links_out_of_step, setup, teardown),
     cmocka_unit_test_setup_teardown(pieces_cut_at_different_places_stay_apart, setup, teardown),
     cmocka_unit_test_setup_teardown(the_children_leg_keeps_responders_apart, setup, teardown),
+    cmocka_unit_test_setup_teardown(copies_of_a_child_count_once, setup, teardown),
     cmocka_unit_test_setup_teardown(a_continuation_never_joins_another_store_s_row, setup, teardown),
     cmocka_unit_test_setup_teardown(a_direct_link_s_pieces_stay_its_own, setup, teardown),
     cmocka_unit_test_setup_teardown(the_longest_msgids_are_kept_whole, setup, teardown),

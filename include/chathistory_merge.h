@@ -263,8 +263,11 @@ enum hm_admit {
   HM_DROP_CONTEXT,   /**< a context child past its cap: dropped; context
                       *   loss is never partial */
   HM_DROP_ROW,       /**< a row past the row cap: dropped, the page is cut */
-  HM_DROP_INVALID    /**< a row whose type this server does not know (a
+  HM_DROP_INVALID,   /**< a row whose type this server does not know (a
                       *   peer's): dropped, counted nowhere */
+  HM_DROP_COPY       /**< another responder's copy of a row or child the
+                      *   leg holds (H5): dropped, counted nowhere, its
+                      *   tags lent to the held one */
 };
 
 /** Take one row (@a is_context: a declared or derived context child) against
@@ -302,11 +305,21 @@ struct hm_page_leg {
   struct hm_idset side;          /**< targets of REDACTs dropped for budget */
 };
 
+/** @a kept, the one copy of a message a merge keeps, takes @a tags (the
+ * client-only tags of a copy it drops) when it has none of its own: the
+ * dropped copy may be the only one that kept them (a local row stored
+ * before relays kept them, or a peer's copy sent with ,C where the kept
+ * one came from an older peer).  NULL or empty @a tags lend nothing. */
+extern void hm_lend_tags(struct HistoryMessage *kept, const char *tags);
+
 /** Take a peer's row into @a leg.  It is a context child when a declaration
  * names it (taken out of the table), else -- only when @a leg->derive and a
  * declaration was lost -- when hm_page_parent places it on the page (parents
  * among @a local and the leg's rows).  A peer's in-span reaction, never
- * declared, stays a row, as on a local page.  It then counts against
+ * declared, stays a row, as on a local page.  Another responder's copy
+ * of a row the leg holds (same msgid and time), or of a child of the
+ * same parent, is dropped uncounted (HM_DROP_COPY), the held one taking
+ * its tags when it has none.  Anything else then counts against
  * @a ctx_max or @a row_max (hm_fed_admit); dropped, it is freed, and a
  * REDACT dropped leaves its target in @a leg->side.
  * @return the admission (HM_DROP_ROW: the caller cuts the page). */

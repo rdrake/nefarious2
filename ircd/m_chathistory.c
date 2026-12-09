@@ -5918,7 +5918,14 @@ static void add_fed_child(struct FedRequest *req, const char *msgid,
   msg->is_context = 1;
   ircd_strncpy(msg->ctx_parent, parent, sizeof(msg->ctx_parent));
   for (tp = &req->k_msgs; *tp; tp = &(*tp)->next)
-    ;
+    if (strcmp((*tp)->msgid, msgid) == 0 && strcmp((*tp)->ctx_parent, parent) == 0
+        && strcmp((*tp)->timestamp, msg->timestamp) == 0) {
+      /* Another store's copy of a child held (H5): not counted, so copies
+       * never fill FED_CHILDREN_MAX; the held one takes its tags. */
+      hm_lend_tags(*tp, msg->client_tags);
+      history_free_messages(msg);
+      return;
+    }
   *tp = msg;
   req->k_count++;
   fed_children_rows++;
@@ -6067,8 +6074,7 @@ static struct HistoryMessage *context_only_peer_rows(struct FedRequest *req,
     uint64_t t;
 
     if ((r = hm_find_dup(rows, m))) {
-      if (!r->client_tags[0] && m->client_tags[0])
-        ircd_strncpy(r->client_tags, m->client_tags, sizeof(r->client_tags));
+      hm_lend_tags(r, m->client_tags);
       pp = &m->next;
       continue;
     }
