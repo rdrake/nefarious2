@@ -94,6 +94,10 @@ void sendcmdto_one_event(struct Client *from, const char *cmd,
   nevents++;
 }
 
+/** Lines passed on to other servers, and what the presence store says of a
+ * window it is given. */
+static int nrelayed, window_is_new;
+
 void sendcmdto_serv_butone_v3(struct Client *from, const char *cmd,
                               const char *tok, struct Client *one,
                               const char *pattern, ...)
@@ -106,6 +110,7 @@ void sendcmdto_serv_butone_v3(struct Client *from, const char *cmd,
   va_end(vd.vd_args);
   nrelays++;
   (void)from; (void)cmd; (void)tok; (void)one; (void)pattern;
+  nrelayed++;
 }
 
 int send_reply(struct Client *to, int reply, ...)
@@ -145,10 +150,11 @@ void webpush_notify_read(const char *account, const char *target,
   npushes++;
 }
 
-void presence_apply_close(const char *anchor, int anchor_is_session,
-                          const char *channel, int64_t start, int64_t end)
+int presence_apply_close(const char *anchor, int anchor_is_session,
+                         const char *channel, int64_t start, int64_t end)
 {
   (void)anchor; (void)anchor_is_session; (void)channel; (void)start; (void)end;
+  return window_is_new;
 }
 
 int64_t presence_norm_time(int64_t v)
@@ -305,6 +311,26 @@ static void join_markread_is_a_reply_line(void **state)
   assert_int_equal(nevents, 0);
 }
 
+/** A window of presence is passed on once: not when it was known here. */
+static void a_known_presence_window_goes_no_further(void **state)
+{
+  static struct Client link;
+  char *parv[] = { "", "alice", "#c", "1735689600000", "1735689700000", NULL };
+
+  (void)state;
+  cli_magic(&link) = CLIENT_MAGIC;
+  cli_status(&link) = STAT_SERVER;
+  nrelayed = 0;
+
+  window_is_new = 1;
+  ms_presencesync(&link, &link, 5, parv);
+  assert_int_equal(nrelayed, 1);
+
+  window_is_new = 0;
+  ms_presencesync(&link, &link, 5, parv);
+  assert_int_equal(nrelayed, 1);
+}
+
 /** No marker, no store, no account: still one reply line, with `*`. */
 static void join_markread_unknown_is_star(void **state)
 {
@@ -422,6 +448,7 @@ int main(void)
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test_setup(join_markread_is_a_reply_line, setup),
+    cmocka_unit_test_setup(a_known_presence_window_goes_no_further, setup),
     cmocka_unit_test_setup(join_markread_unknown_is_star, setup),
     cmocka_unit_test_setup(a_session_marker_moves_forward_by_number, setup),
     cmocka_unit_test_setup(a_servers_marker_is_taken, setup),
