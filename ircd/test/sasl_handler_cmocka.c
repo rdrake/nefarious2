@@ -4874,6 +4874,23 @@ static void toolong_ends_iauth_exchange(void **state)
   }
 }
 
+/** An IAuth exchange that times out: the program is told A X, once. */
+static void timeout_ends_iauth_exchange(void **state)
+{
+  struct Client *c;
+
+  sasl_init_once();
+  local_off = 1;
+  iauth_on = 1;
+  iauth_aborts = 0;
+  c = new_client(48, "it", 1, REG_KEEPS);
+  assert_int_equal(authenticate(c, "PLAIN"), 0);
+  fire_timer(&cli_sasltimeout(c));
+  assert_int_equal(iauth_aborts, 1);
+  assert_int_equal(abort_reply, SASL_ABORT_REPLY_TIMEOUT);
+  assert_no_exchange(c);
+}
+
 /** AUTHENTICATE * still answers 906 in the services tier (the shared end). */
 static void star_abort_services_exchange(void **state)
 {
@@ -7340,6 +7357,7 @@ int main(void)
     cmocka_unit_test_setup(pipelined_credentials_stay_with_services, setup),
     cmocka_unit_test_setup(chunked_response_answered_once, setup),
     cmocka_unit_test_setup(toolong_ends_iauth_exchange, setup),
+    cmocka_unit_test_setup(timeout_ends_iauth_exchange, setup),
     cmocka_unit_test_setup(health_change_tells_the_difference, setup),
     cmocka_unit_test_setup(config_change_empties_the_login_caches, setup),
     cmocka_unit_test_setup(config_change_ends_exchanges_in_progress, setup),
