@@ -844,8 +844,7 @@ void close_connection(struct Client *cptr)
       aconf->hold += ((aconf->hold - cli_since(cptr) >
 		       feature_int(FEAT_HANGONGOODLINK)) ?
 		      feature_int(FEAT_HANGONRETRYDELAY) : ConfConFreq(aconf));
-/*        if (nextconnect > aconf->hold) */
-/*          nextconnect = aconf->hold; */
+      try_connections_by(aconf->hold);
     }
   }
   else if (IsUser(cptr)) {
