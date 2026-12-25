@@ -104,6 +104,12 @@ NEVER(sendcmdto_set_inbound_link)
 void *GlobalChannelList;
 NEVER(sslonly_drop_plaintext_devices)
 
+/* What a login's session choice (bounce_auto_resume()) can reach besides an
+ * orphan's reclaim: the held ghost's nick, a registration put off. */
+NEVER(hChangeClient)
+NEVER(register_user)
+NEVER(ssl_pending)
+
 /* What a hold, a promotion and a yield call beyond an attach (the socket
  * that closes, the user counts' tune file, the channels and the away of
  * a face that leaves): nothing, for a case that says it drives one
