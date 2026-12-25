@@ -296,7 +296,7 @@ static int deliver_multiline_dm_to_one(struct Client *sptr,
                   cli_yxx(sptr), con_batch_seq(cli_connect(route_to))++);
 
     {
-      char tagbuf[512];
+      char tagbuf[4608];
       int taglen = format_batch_open_tags(tagbuf, sizeof(tagbuf), route_to, sptr,
                      batch_timebuf, batch_base_msgid,
                      (label && label[0]) ? label : NULL,
@@ -1949,7 +1949,7 @@ static void ml_echo_channel(struct Client *sptr, struct Channel *chptr,
     batch_ref_make(batchid, sizeof(batchid), cli_yxx(cli_user(sptr)->server),
                   cli_yxx(sptr), con_batch_seq(con)++);
     {
-      char tagbuf[512];
+      char tagbuf[4608];
       int taglen = format_batch_open_tags(tagbuf, sizeof(tagbuf), sptr, sptr,
                      batch_timebuf, batch_base_msgid,
                      label, con_ml_client_tags(con));
@@ -2110,8 +2110,7 @@ process_multiline_batch(struct Client *sptr)
       room = relay_text_budget(sptr, cmd_str, strlen(chptr->chname), 0);
     else if (!IsServiceClient(acptr))
       room = relay_dm_text_budget(sptr, cmd_str, acptr,
-                                  strlen(batch_base_msgid),
-                                  strlen(con_ml_client_tags(con)), 1);
+                                  strlen(batch_base_msgid), 1);
     lines = ml_split_lines(con_ml_messages(con), room);
     con_ml_msg_count(con) = lines;
     if (lines > max_lines) {
@@ -2226,7 +2225,7 @@ process_multiline_batch(struct Client *sptr)
         /* Per IRCv3 multiline spec, server tags (time, msgid, account) and
          * client-only tags go on the BATCH + opener, not inner messages. */
         {
-          char tagbuf[512];
+          char tagbuf[4608];
           int taglen = format_batch_open_tags(tagbuf, sizeof(tagbuf), to, sptr,
                          batch_timebuf, batch_base_msgid, NULL,
                          con_ml_client_tags(con));
@@ -3523,7 +3522,7 @@ struct S2SMultilineBatch {
   int is_notice;                /**< 1 if NOTICE batch, 0 if PRIVMSG */
   time_t start_time;            /**< When batch started */
   char paste_url[PASTE_URL_MAX]; /**< Forwarded paste URL from originating server */
-  char client_tags[512];        /**< Client-only tags from batch opener */
+  char client_tags[4096];       /**< Client-only tags from batch opener */
   char msgid[64];               /**< Base msgid from originating server */
   uint64_t time_ms;             /**< Timestamp (ms) from originating server */
   /** The batch's relay route (W5 Task 13, ml_onward_links()): the links its
@@ -3920,7 +3919,7 @@ deliver_s2s_multiline_batch(struct S2SMultilineBatch *batch, struct Client *cptr
         /* Per IRCv3 multiline spec, server tags (time, msgid, account) and
          * client-only tags go on the BATCH + opener. */
         {
-          char tagbuf[512];
+          char tagbuf[4608];
           ms_to_time_tag(timebuf, sizeof(timebuf),
                          batch->time_ms ? batch->time_ms
                                         : msgid_decode_time_ms(batch_base_msgid));
@@ -3975,7 +3974,7 @@ deliver_s2s_multiline_batch(struct S2SMultilineBatch *batch, struct Client *cptr
       /* Per IRCv3 multiline spec, server tags (time, msgid, account) and
        * client-only tags go on the BATCH + opener. */
       {
-        char tagbuf[512];
+        char tagbuf[4608];
         ms_to_time_tag(timebuf, sizeof(timebuf),
                        batch->time_ms ? batch->time_ms
                                       : msgid_decode_time_ms(batch_base_msgid));
