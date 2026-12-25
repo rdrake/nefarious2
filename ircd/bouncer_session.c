@@ -14943,6 +14943,7 @@ void bounce_alias_join_echo(struct Client *alias, struct Channel *chptr,
   if (!CapRecipientHas(alias, CAP_NOIMPLICITNAMES) &&
       !CapRecipientHas(alias, CAP_NOIMPLICITNAMES_LEGACY))
     do_names(alias, chptr, NAMES_ALL|NAMES_EON);
+  metadata_send_join_notifications(alias, chptr);
 }
 
 /** Send post-join replies (TOPIC, MARKREAD, NAMES) to all local aliases
@@ -14984,6 +14985,7 @@ void bounce_send_alias_join_replies(struct Channel *chptr, struct Client *who)
     send_markread_on_join(acli, chptr->chname);
     if (!HasNoImplicitNames(acli))
       do_names(acli, chptr, NAMES_ALL|NAMES_EON);
+    metadata_send_join_notifications(acli, chptr);
   }
 
 }
@@ -22656,6 +22658,7 @@ void bounce_send_channel_state(struct Client *cptr)
     if (!CapRecipientHas(cptr, CAP_NOIMPLICITNAMES) &&
         !CapRecipientHas(cptr, CAP_NOIMPLICITNAMES_LEGACY))
       do_names(cptr, chptr, NAMES_ALL|NAMES_EON);
+    metadata_send_join_notifications(cptr, chptr);
   }
 
   if (wrap_in_persistence_batch)
