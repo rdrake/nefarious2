@@ -382,6 +382,7 @@ static const char *profile_list;    /* the active profile's effective channel
                                      * list; "" is no filter */
 static struct Client *kept_out;     /* whom bounce_tls_kept_out() answers for */
 static int profile_adds, profile_removes;
+static int part_ends_channel;       /* joinbuf_join() took the last member */
 static char profile_added[CHANNELLEN + 1], profile_removed[CHANNELLEN + 1];
 static int wants_asked, wants_answer;   /* bounce_account_wants_channel() */
 static int bxv_minus;               /* bounce_visibility_membership(.., 0) */
@@ -477,6 +478,7 @@ static int world_setup(void **state)
   profile_list = "";
   kept_out = NULL;
   profile_adds = profile_removes = 0;
+  part_ends_channel = 0;
   profile_added[0] = profile_removed[0] = '\0';
   wants_asked = wants_answer = 0;
   bxv_minus = 0;
@@ -1415,6 +1417,8 @@ void joinbuf_join(struct JoinBuf *jbuf, struct Channel *chan,
   (void)jbuf; (void)flags;
   assert_true(njoined < MAXREC);
   joined[njoined++] = chan;
+  if (part_ends_channel)
+    chan->chname[0] = '\0';   /* freed: nothing may read it */
 }
 
 int joinbuf_flush(struct JoinBuf *jbuf)
@@ -3151,6 +3155,24 @@ static void test_part_shrinks_the_profile_of_a_logged_in_connection(void **state
   assert_int_equal(nsent, 0);
 }
 
+/* The PART of the last member ends the channel; the profile is still told
+ * which one it was. */
+static void test_part_of_the_last_member_shrinks_the_profile(void **state)
+{
+  struct Client *dave = logged_in("dave", "AAB", 4);
+  struct Channel *ch = fake_channel("#x");
+  (void)state;
+
+  add_member(ch, dave, 0, 0);
+  profile_list = "#x";
+  part_ends_channel = 1;
+  deliver(m_part, dave, dave, "#x");
+
+  assert_int_equal(njoined, 1);
+  assert_int_equal(profile_removes, 1);
+  assert_string_equal(profile_removed, "#x");
+}
+
 /* ... and where another profile of the account still wants the channel,
  * no PART goes out at all: the parting connection is told it parted, so
  * is every other connection of the account on the same profile (a device
@@ -3828,6 +3850,7 @@ int main(void)
     T(test_join_refusals_answer_the_device),
     T(test_join_target_limit_answers_the_device),
     T(test_part_shrinks_the_profile_of_a_logged_in_connection),
+    T(test_part_of_the_last_member_shrinks_the_profile),
     T(test_part_another_profile_wants_is_suppressed),
     T(test_part_of_a_connection_kept_out_is_an_ordinary_part),
     T(test_part_of_a_kicked_session_is_not_on_the_channel),
