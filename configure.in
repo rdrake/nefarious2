@@ -1129,6 +1129,7 @@ if test x"$unet_cv_enable_keycloak" = xyes; then
     KC_CMOCKA_TESTPROGS="$KC_CMOCKA_TESTPROGS webpush_send_cmocka"
   fi
 
+  KC_CMOCKA_TESTPROGS="$KC_CMOCKA_TESTPROGS sasl_conf_cmocka"
   AC_DEFINE([USE_LIBKC], , [Define if Keycloak support (in-tree ircd/kc) is built])
   AC_MSG_NOTICE([Keycloak support enabled (in-tree ircd/kc)])
 fi
