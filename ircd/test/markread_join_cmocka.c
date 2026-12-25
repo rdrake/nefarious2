@@ -190,6 +190,7 @@ static struct {
 } marks[MAXMARK];
 static int nmarks;
 static int store_up = 1;
+static int store_full;           /* no room for a marker on a new target */
 
 int metadata_lmdb_is_available(void)
 {
@@ -227,6 +228,8 @@ int metadata_readmarker_set(const char *account, const char *target,
   if (i >= 0) {
     if (markread_ts_parse(marks[i].ts, &have) && ms <= have)
       return 1;
+  } else if (store_full) {
+    return 2;
   } else {
     assert_true(nmarks < MAXMARK);
     i = nmarks++;
@@ -273,6 +276,7 @@ static int setup(void **state)
   forget();
   nmarks = 0;
   store_up = 1;
+  store_full = 0;
   GlobalClientList = NULL;
   ircd_strncpy(cli_name(&me), "irc.example", sizeof(me.cli_name));
   return 0;
